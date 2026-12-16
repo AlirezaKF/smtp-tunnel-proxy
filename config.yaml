@@ -79,8 +79,8 @@ tunnel:
   adaptive_connections: false
   min_connections: 2
   max_connections: 16
-  scale_up_active_channels: 2
-  scale_up_bytes_per_second: 131072
+  scale_up_active_channels: 2  # demand threshold per target session
+  scale_up_bytes_per_second: 131072  # legacy key; no longer triggers scale-up
   scale_down_idle_seconds: 180
   # Noise floor controls: short DNS/DoH-style channels still pass normally,
   # but do not keep adaptive reverse sessions scaled up.
@@ -135,6 +135,7 @@ transport:
   # drain_bytes and drain_interval_ms are legacy accepted keys (no longer used).
   tcp_nodelay: true
   tcp_keepalive: true
+  reverse_flow_control: true  # FC1 only when both reverse peers support and enable it
 
 # ============================================================================
 # SMTP Compatibility Configuration - Optional

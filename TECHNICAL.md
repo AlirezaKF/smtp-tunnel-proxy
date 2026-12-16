@@ -969,3 +969,9 @@ Both client and server use Python's `asyncio` for efficient handling of multiple
 - **Current Version:** 1.3.0
 - **Protocol Version:** Binary streaming v1
 - **Minimum Python:** 3.8
+
+## Reverse FC1 (1.3.2 release candidate)
+
+After successful reverse AUTH over TLS, an enabled access advertises `STP-FC1` in the 235 response; an enabled new dialer requests `BINARY FC1`, and the access confirms `299 ... FC1`. Without this mutual agreement both endpoints use legacy framing. Header remains 5 bytes. Type 0x08 is a negotiated channel-scoped WINDOW_UPDATE carrying a positive 4-byte big-endian credit increment. Each endpoint starts with 2 MiB of credit per channel per direction. The receiver decrements credit before queueing and returns credit after local write/drain (typically batched at 256 KiB). A per-channel worker drains queued DATA in order before applying remote CLOSE. Invalid credit/window raises a protocol error; no silently discarded prefix on a valid open stream. No TCP half-close extension is introduced. Limit is 16 active/pending channels per negotiated session, or up to 32 MiB inbound credit-backed queue per session plus Python/transport/kernel buffers. Both ends still share the TLS write lock and underlying TCP ordering. This is not a full fair byte scheduler or TCP loss remedy.
+
+Scale-up is occupancy-driven; no throughput-only expansion. Scale-down retains existing idle behavior. Extra TCP_INFO counters use length-guarded Linux UAPI offsets and are never routing inputs.

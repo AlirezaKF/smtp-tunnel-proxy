@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Server - Fast Binary Mode
 
-Version: 1.3.1
+Version: 1.3.2
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from common import (
     ActiveFrameBuffer,
+    ChannelFlow, FRAME_WINDOW_UPDATE, FLOW_MAX_CHANNELS,
     tcp_diagnostics,
     MetricsConfig,
     build_metrics_config,
@@ -347,6 +348,8 @@ class TunnelSession:
         """Handle a binary frame."""
         if frame_type == FRAME_CONNECT:
             await self._handle_connect(channel_id, payload)
+        elif frame_type == FRAME_WINDOW_UPDATE:
+            raise FrameProtocolError('unnegotiated WINDOW_UPDATE')
         elif frame_type == FRAME_DATA:
             await self._handle_data(channel_id, payload)
         elif frame_type == FRAME_CLOSE:
@@ -573,6 +576,7 @@ class ReverseExitSession:
         transport_config: TransportConfig = None,
         session_id: int = 1,
         stats_callback=None,
+        flow_control=False,
     ):
         self.reader = reader
         self.writer = writer
@@ -588,6 +592,8 @@ class ReverseExitSession:
         self.keepalive_ack_event = asyncio.Event()
         self.connected = True
         self.stats_callback = stats_callback
+        self.flow_control = flow_control
+        self.flows = {}
 
     async def run(self):
         frame_buffer = ActiveFrameBuffer()
@@ -620,10 +626,16 @@ class ReverseExitSession:
         if frame_type == FRAME_CONNECT:
             if channel_id in self.channels or channel_id in self.connect_tasks:
                 raise FrameProtocolError("duplicate CONNECT channel")
-            if len(self.connect_tasks) >= 64:
+            if len(self.connect_tasks) >= 64 or (self.flow_control and len(set(self.channels) | set(self.connect_tasks)) >= FLOW_MAX_CHANNELS):
                 await self._send_frame(FRAME_CONNECT_FAIL, channel_id)
                 return
             self.connect_tasks[channel_id] = asyncio.create_task(self._connect_worker(channel_id, payload))
+        elif frame_type == FRAME_WINDOW_UPDATE:
+            if not self.flow_control:
+                raise FrameProtocolError('unnegotiated WINDOW_UPDATE')
+            flow = self.flows.get(channel_id)
+            if flow:
+                flow.update(payload)
         elif frame_type == FRAME_DATA:
             await self._handle_data(channel_id, payload)
         elif frame_type == FRAME_CLOSE:
@@ -667,6 +679,11 @@ class ReverseExitSession:
                     connected=True,
                 )
                 self.channels[channel_id] = channel
+                if self.flow_control:
+                    flow = ChannelFlow(channel_id, self._send_frame,
+                        lambda notify: self._finish_flow(channel, notify))
+                    self.flows[channel_id] = flow
+                    flow.attach(writer)
                 if self.stats_callback:
                     self.stats_callback.record_channel_open(self.session_id, channel_id, host, port)
                 if not await self._send_frame(FRAME_CONNECT_OK, channel_id):
@@ -691,6 +708,11 @@ class ReverseExitSession:
                 channel_id=channel_id,
                 bytes_in=len(payload),
             )
+        if self.flow_control:
+            flow = self.flows.get(channel_id)
+            if flow:
+                flow.feed(payload)
+            return
         channel = self.channels.get(channel_id)
         if channel and channel.connected and channel.writer:
             try:
@@ -703,7 +725,15 @@ class ReverseExitSession:
         else:
             logger.debug(f"[reverse session {self.session_id}] Dropping DATA for unknown ch={channel_id}")
 
+    async def _finish_flow(self, channel, notify):
+        await self._close_channel(channel)
+        if notify and self.connected:
+            await self._send_frame(FRAME_CLOSE, channel.channel_id)
+
     async def _handle_close(self, channel_id: int):
+        if self.flow_control and channel_id in self.flows:
+            self.flows[channel_id].eof()
+            return
         pending = self.connect_tasks.pop(channel_id, None)
         if pending:
             pending.cancel()
@@ -718,7 +748,13 @@ class ReverseExitSession:
                 data = await channel.reader.read(self.transport_config.read_chunk_size)
                 if not data or not channel.connected:
                     break
-                if not await self._send_frame(FRAME_DATA, channel.channel_id, data):
+                if self.flow_control:
+                    flow = self.flows.get(channel.channel_id)
+                    if not flow or not await flow.send(data):
+                        if flow and flow.remote_eof and flow.task:
+                            await asyncio.shield(flow.task)
+                        break
+                elif not await self._send_frame(FRAME_DATA, channel.channel_id, data):
                     break
         except Exception as e:
             logger.warning("Channel read failed session=%s ch=%s error=%s", self.session_id, channel.channel_id, type(e).__name__)
@@ -764,6 +800,9 @@ class ReverseExitSession:
         if not channel.connected:
             return
         channel.connected = False
+        flow = self.flows.pop(channel.channel_id, None)
+        if flow:
+            flow.abort()
         if self.channels.get(channel.channel_id) is channel:
             self.channels.pop(channel.channel_id, None)
             if self.stats_callback:
@@ -1086,10 +1125,9 @@ class ReverseDialer:
         min_conn = int(self.tunnel_config.min_connections)
         max_conn = int(self.tunnel_config.max_connections)
         old_target = self.target_connections
-        rate = self._recent_bytes_per_second()
+        self._recent_bytes_per_second()
         active_channels = self.total_active_channels()
         active_real_channels = self.active_real_channel_count(now)
-        has_recent_user_channel = self.has_recent_user_channel_activity(now)
         noise_bytes = self.recent_noise_bytes(now)
         reason = None
         last_real_activity = max(
@@ -1109,15 +1147,11 @@ class ReverseDialer:
             reason = 'idle'
 
         elif (
-            active_real_channels >= int(self.tunnel_config.scale_up_active_channels)
-            or (
-                has_recent_user_channel
-                and self.total_real_user_bytes() >= int(self.tunnel_config.scale_up_min_user_bytes)
-                and rate >= int(self.tunnel_config.scale_up_bytes_per_second)
-            )
+            active_real_channels > self.target_connections * int(self.tunnel_config.scale_up_active_channels)
+            and self.active_session_count() >= self.target_connections
         ):
             self.target_connections = min(max_conn, max(min_conn, self.target_connections + 1))
-            reason = 'active_channels' if active_real_channels >= int(self.tunnel_config.scale_up_active_channels) else 'user_throughput'
+            reason = 'channel_occupancy'
         elif (
             self.target_connections > min_conn
             and active_channels == 0
@@ -1149,13 +1183,7 @@ class ReverseDialer:
                     f"reason={reason} idle_for={idle_for:.0f}s"
                 )
             else:
-                if reason == 'user_throughput':
-                    logger.info(
-                        f"Reverse adaptive scale up: target={self.target_connections} "
-                        f"reason={reason} bps={rate:.0f} active_channels={active_channels}"
-                    )
-                else:
-                    logger.info(f"Reverse adaptive scale up: target={self.target_connections} reason={reason}")
+                logger.info(f"Reverse adaptive scale up: target={self.target_connections} reason={reason}")
         return self.target_connections, reason
 
     def choose_idle_sessions_to_close(self, count: int) -> Set[int]:
@@ -1323,7 +1351,7 @@ class ReverseDialer:
             if not verify_peer_fingerprint(ssl_object, self.reverse_config.tls.cert_fingerprint_sha256):
                 raise ssl.SSLError("reverse TLS certificate fingerprint mismatch")
 
-    async def _smtp_handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+    async def _smtp_handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         line = await self._read_line(reader)
         if not line or not line.startswith('220'):
             return False
@@ -1353,11 +1381,12 @@ class ReverseDialer:
             logger.warning("Reverse authentication rejected by Access Node")
             return False
 
-        await self._send_line(writer, "BINARY")
+        flow_control = self.transport_config.reverse_flow_control and line.endswith(' STP-FC1')
+        await self._send_line(writer, "BINARY FC1" if flow_control else "BINARY")
         line = await self._read_line(reader)
-        if not line or not line.startswith('299'):
+        if not line or not line.startswith('299') or (flow_control and not line.endswith(' FC1')):
             return False
-        return True
+        return 'fc1' if flow_control else 'legacy'
 
     async def connect_once(self, session_id: int):
         logger.info(
@@ -1376,7 +1405,8 @@ class ReverseDialer:
             self.connecting_sessions.discard(session_id)
         apply_socket_options(writer, self.transport_config)
         try:
-            if not await self._smtp_handshake(reader, writer):
+            negotiated = await self._smtp_handshake(reader, writer)
+            if not negotiated:
                 raise ConnectionError("reverse SMTP/TLS/auth handshake failed")
             logger.info(f"Reverse dial session {session_id} authenticated")
             session = ReverseExitSession(
@@ -1388,10 +1418,11 @@ class ReverseDialer:
                 self.transport_config,
                 session_id=session_id,
                 stats_callback=self,
+                flow_control=negotiated == "fc1",
             )
             self.record_session_connected(session_id)
             self.session_writers[session_id] = writer
-            logger.info("Reverse exit session=%s tcp=%s", session_id, tcp_diagnostics(writer))
+            logger.info("Reverse exit session=%s flow=%s tcp=%s", session_id, negotiated, tcp_diagnostics(writer))
             await session.run()
         finally:
             self.record_session_disconnected(session_id)

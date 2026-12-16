@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Client - Fast Binary Mode
 
-Version: 1.3.1
+Version: 1.3.2
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from common import (
     ActiveFrameBuffer,
+    ChannelFlow, FRAME_WINDOW_UPDATE, FLOW_MAX_CHANNELS,
     _as_bool,
     tcp_diagnostics,
     ClientConfig,
@@ -139,6 +140,8 @@ class TunnelClient:
         self.session_id = 0
         self.session_pool = None
         self.session_stats = None
+        self.flow_control = False
+        self.flows = {}
 
     async def connect(self) -> bool:
         """Connect and do SMTP handshake, then switch to binary mode."""
@@ -364,6 +367,11 @@ class TunnelClient:
         if frame_type == FRAME_CONNECT_OK:
             if channel_id in self.connect_events:
                 self.opening_channels.add(channel_id)
+                if self.flow_control:
+                    if channel_id in self.flows:
+                        raise FrameProtocolError("duplicate CONNECT_OK")
+                    self.flows[channel_id] = ChannelFlow(channel_id, self.send_frame,
+                        lambda notify: self._finish_flow(channel_id, notify))
                 self.connect_results[channel_id] = True
                 self.connect_events[channel_id].set()
             else:
@@ -377,7 +385,19 @@ class TunnelClient:
                 logger.debug(f"Ignoring CONNECT_FAIL for unknown ch={channel_id}")
             self.opening_channels.discard(channel_id)
 
+        elif frame_type == FRAME_WINDOW_UPDATE:
+            if not self.flow_control:
+                raise FrameProtocolError('unnegotiated WINDOW_UPDATE')
+            flow = self.flows.get(channel_id)
+            if flow:
+                flow.update(payload)
+
         elif frame_type == FRAME_DATA:
+            if self.flow_control:
+                flow = self.flows.get(channel_id)
+                if flow:
+                    flow.feed(payload)
+                return
             channel = self.channels.get(channel_id)
             if channel and channel.connected:
                 try:
@@ -405,6 +425,9 @@ class TunnelClient:
                 logger.debug(f"Dropping DATA for unknown ch={channel_id}")
 
         elif frame_type == FRAME_CLOSE:
+            if self.flow_control and channel_id in self.flows:
+                self.flows[channel_id].eof()
+                return
             channel = self.channels.get(channel_id)
             if channel:
                 await self._close_channel(channel)
@@ -471,6 +494,13 @@ class TunnelClient:
         if cid in self.failed_opening_channels or not self.connected:
             await self._close_channel(channel)
             return
+        if self.flow_control:
+            flow = self.flows.get(cid)
+            if not flow:
+                await self._close_channel(channel)
+                return
+            flow.attach(channel.writer)
+            return
         pending_data = self.pending_channel_data.pop(cid, [])
         try:
             # No await between publishing and queuing the complete early prefix.
@@ -492,6 +522,8 @@ class TunnelClient:
         if not self.connected:
             return 0, False
 
+        if self.flow_control and len(set(self.flows) | set(self.connect_events)) >= FLOW_MAX_CHANNELS:
+            return 0, False
         if channel_id is None:
             try:
                 channel_id = await self._allocate_channel_id()
@@ -534,6 +566,9 @@ class TunnelClient:
         self.connect_events.pop(channel_id, None)
         self.connect_results.pop(channel_id, None)
         if not success:
+            flow = self.flows.pop(channel_id, None)
+            if flow:
+                flow.abort()
             self.opening_channels.discard(channel_id)
             self.pending_channel_data.pop(channel_id, None)
             self.pending_close_channels.discard(channel_id)
@@ -549,17 +584,38 @@ class TunnelClient:
 
     async def send_data(self, channel_id: int, data: bytes):
         """Send data on channel."""
+        if self.flow_control:
+            flow = self.flows.get(channel_id)
+            if not flow:
+                return False
+            sent = await flow.send(data)
+            if not sent and flow.remote_eof and flow.task:
+                await asyncio.shield(flow.task)
+            return sent
         return await self.send_frame(FRAME_DATA, channel_id, data)
 
     async def close_channel_remote(self, channel_id: int):
         """Tell server to close channel."""
+        flow = self.flows.get(channel_id)
+        if flow and flow.remote_eof:
+            return True
         return await self.send_frame(FRAME_CLOSE, channel_id)
+
+    async def _finish_flow(self, cid, notify):
+        channel = self.channels.get(cid)
+        if channel:
+            await self._close_channel(channel)
+        if notify and self.connected:
+            await self.send_frame(FRAME_CLOSE, cid)
 
     async def _close_channel(self, channel: Channel):
         """Close local channel."""
         if not channel.connected:
             return
         channel.connected = False
+        flow = self.flows.pop(channel.channel_id, None)
+        if flow:
+            flow.abort()
 
         if self.channels.get(channel.channel_id) is channel:
             self.channels.pop(channel.channel_id, None)
@@ -574,6 +630,9 @@ class TunnelClient:
             logger.debug("Channel close session=%s ch=%s error=%s", self.session_id, channel.channel_id, type(exc).__name__)
 
     async def cleanup_channel(self, channel_id: int):
+        flow = self.flows.pop(channel_id, None)
+        if flow:
+            flow.abort()
         was_opening = channel_id in self.opening_channels or channel_id in self.connect_events
         self.opening_channels.discard(channel_id)
         self.pending_channel_data.pop(channel_id, None)
@@ -610,6 +669,9 @@ class TunnelClient:
         self.pending_channel_data.clear()
         self.pending_close_channels.clear()
         self.failed_opening_channels.clear()
+        for flow in self.flows.values():
+            flow.abort()
+        self.flows.clear()
 
 
 # ============================================================================
@@ -710,10 +772,11 @@ class ReverseSessionPool:
                 (self.stats[session_id].active_channels, session_id, tunnel)
                 for session_id, tunnel in self.sessions.items()
                 if self._is_healthy_locked(session_id, tunnel)
+                and (not tunnel.flow_control or self.stats[session_id].active_channels < FLOW_MAX_CHANNELS)
             ]
             if not candidates:
                 return 0, None
-            _, session_id, tunnel = min(candidates, key=lambda item: (item[0], self.stats[item[1]].last_assigned, item[1]))
+            _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
             return session_id, tunnel
 
     async def _allocate_channel_id_locked(self) -> int:
@@ -774,11 +837,12 @@ class ReverseSessionPool:
                     (self.stats[session_id].active_channels, session_id, tunnel)
                     for session_id, tunnel in self.sessions.items()
                     if self._is_healthy_locked(session_id, tunnel)
+                    and (not tunnel.flow_control or self.stats[session_id].active_channels < FLOW_MAX_CHANNELS)
                 ]
                 if not candidates:
                     logger.warning("No healthy reverse tunnel session available for CONNECT destination=[redacted]")
                     return 0, False
-                _, session_id, tunnel = min(candidates, key=lambda item: (item[0], self.stats[item[1]].last_assigned, item[1]))
+                _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
                 try:
                     channel_id = await self._allocate_channel_id_locked()
                 except RuntimeError as e:
@@ -832,7 +896,8 @@ class ReverseSessionPool:
         tunnel = await self._tunnel_for_channel(channel_id)
         if tunnel:
             if not await tunnel.send_data(channel_id, data):
-                await self.mark_unhealthy(getattr(tunnel, 'session_id', 0))
+                if not tunnel.connected:
+                    await self.mark_unhealthy(getattr(tunnel, 'session_id', 0))
                 return False
             return True
         return False
@@ -949,7 +1014,7 @@ class ReverseAccessListener:
         writer._transport = new_transport
         reader._transport = new_transport
 
-    async def _smtp_handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer_str: str) -> bool:
+    async def _smtp_handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer_str: str):
         hostname = self.reverse_config.tls.domain or socket.gethostname()
         await self._send_line(writer, f"220 {hostname} ESMTP Postfix (Ubuntu)")
 
@@ -997,13 +1062,14 @@ class ReverseAccessListener:
             await asyncio.sleep(1.0)
             return False
 
-        await self._send_line(writer, "235 2.7.0 Authentication successful")
+        await self._send_line(writer, "235 2.7.0 Authentication successful" + (" STP-FC1" if self.transport_config.reverse_flow_control else ""))
 
         line = await self._read_line(reader)
-        if line != "BINARY":
+        if line != "BINARY" and not (line == "BINARY FC1" and self.transport_config.reverse_flow_control):
             return False
-        await self._send_line(writer, "299 Binary mode activated")
-        return True
+        flow_control = line == "BINARY FC1"
+        await self._send_line(writer, "299 Binary mode activated" + (" FC1" if flow_control else ""))
+        return 'fc1' if flow_control else 'legacy'
 
     async def handle_dialer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info('peername')
@@ -1022,7 +1088,8 @@ class ReverseAccessListener:
         keepalive_task = None
 
         try:
-            if not await self._smtp_handshake(reader, writer, peer_str):
+            negotiated = await self._smtp_handshake(reader, writer, peer_str)
+            if not negotiated:
                 logger.warning(f"Reverse handshake failed from {peer_str}")
                 return
 
@@ -1040,13 +1107,14 @@ class ReverseAccessListener:
                 transport_config=self.transport_config,
                 logging_config=self.logging_config,
             )
+            tunnel.flow_control = negotiated == "fc1"
             tunnel.reader = reader
             tunnel.writer = writer
             tunnel.connected = True
             tunnel._apply_socket_options()
             session_id = await self.session_pool.add_session(tunnel)
 
-            logger.info(f"Reverse tunnel session {session_id} authenticated: {peer_str} tcp={tcp_diagnostics(writer)}")
+            logger.info(f"Reverse tunnel session {session_id} authenticated: {peer_str} flow={negotiated} tcp={tcp_diagnostics(writer)}")
             receiver_task = asyncio.create_task(tunnel._receiver_loop())
             keepalive_task = asyncio.create_task(tunnel.keepalive_loop())
             await receiver_task

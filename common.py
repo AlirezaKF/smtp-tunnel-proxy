@@ -2,7 +2,7 @@
 SMTP Tunnel - Common Protocol and Utilities
 Shared components for both client and server.
 
-Version: 1.3.1
+Version: 1.3.2
 """
 
 import struct
@@ -19,6 +19,7 @@ import sys
 import logging
 import ipaddress
 from enum import IntEnum
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional, List, Tuple, Dict
 from datetime import datetime, timezone
@@ -39,17 +40,26 @@ def tcp_diagnostics(writer) -> dict:
         sock = writer.get_extra_info('socket')
         if not sock or sock.family not in (socket.AF_INET, socket.AF_INET6):
             return {}
-        raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
         if len(raw) < 104:
             return {}
         # Linux UAPI tcp_info: 8 bytes of flags, then native uint32 fields.
         values = struct.unpack_from('=24I', raw, 8)
         local = writer.get_extra_info('sockname')
         peer = writer.get_extra_info('peername')
-        return dict(local_port=local[1], peer_port=peer[1],
+        result = dict(local_port=local[1], peer_port=peer[1],
                     rtt_us=values[15], snd_cwnd=values[18],
                     unacked=values[4], total_retrans=values[23],
                     write_buffer=writer.transport.get_write_buffer_size())
+        # Append-only Linux UAPI layout; omit unavailable fields on older kernels.
+        for name, offset, fmt in (('bytes_acked', 120, 'Q'), ('bytes_received', 128, 'Q'),
+                                  ('notsent_bytes', 144, 'I'), ('data_segs_out', 156, 'I'),
+                                  ('delivery_rate_Bps', 160, 'Q'), ('rwnd_limited_us', 176, 'Q'),
+                                  ('sndbuf_limited_us', 184, 'Q'), ('bytes_sent', 200, 'Q'),
+                                  ('bytes_retrans', 208, 'Q')):
+            if len(raw) >= offset + struct.calcsize('=' + fmt):
+                result[name] = struct.unpack_from('=' + fmt, raw, offset)[0]
+        return result
     except (OSError, AttributeError, TypeError, ValueError, IndexError, struct.error):
         return {}
 
@@ -99,6 +109,11 @@ FRAME_CONNECT_FAIL = MsgType.CONNECT_FAIL.value
 FRAME_CLOSE = MsgType.CLOSE.value
 FRAME_KEEPALIVE = MsgType.KEEPALIVE.value
 FRAME_KEEPALIVE_ACK = MsgType.KEEPALIVE_ACK.value
+# Reverse-only extension negotiated after authenticated TLS handshake.
+FRAME_WINDOW_UPDATE = 0x08
+FLOW_WINDOW = 2 * 1024 * 1024
+FLOW_UPDATE_THRESHOLD = 256 * 1024
+FLOW_MAX_CHANNELS = 16
 
 FRAME_HEADER_SIZE = 5  # type(1) + channel_id(2) + payload_len(2)
 MAX_CHANNEL_ID = 0xFFFF
@@ -112,6 +127,7 @@ VALID_FRAME_TYPES = {
     FRAME_CLOSE,
     FRAME_KEEPALIVE,
     FRAME_KEEPALIVE_ACK,
+    FRAME_WINDOW_UPDATE,
 }
 
 CONTROL_FRAME_TYPES = {FRAME_KEEPALIVE, FRAME_KEEPALIVE_ACK}
@@ -169,6 +185,117 @@ def parse_frame_header(data: bytes) -> Tuple[int, int, int]:
     frame_type, channel_id, payload_len = struct.unpack('>BHH', data[:FRAME_HEADER_SIZE])
     validate_frame_header(frame_type, channel_id, payload_len)
     return frame_type, channel_id, payload_len
+
+
+class ChannelFlow:
+    """Bounded, credit-based independent receive worker for negotiated reverse channels.
+
+    Both endpoints start with the same implicit window. Bytes are credited only
+    after local write/drain. CLOSE is ordered after all prior DATA, not after a
+    blocking wait in the shared frame receiver. No background drain per writer.
+    """
+    def __init__(self, channel_id, send_frame, close_local):
+        self.channel_id = channel_id
+        self.send_frame = send_frame
+        self.close_local = close_local
+        self.send_credit = FLOW_WINDOW
+        self.recv_credit = FLOW_WINDOW
+        self.credit_event = asyncio.Event()
+        self.credit_event.set()
+        self.ready = asyncio.Event()
+        self.queue = deque()
+        self.queued_bytes = 0
+        self.remote_eof = False
+        self.closed = False
+        self.task = None
+        self.writer = None
+
+    def feed(self, payload):
+        if self.closed or self.remote_eof or not payload or len(payload) > self.recv_credit:
+            raise FrameProtocolError('invalid DATA or receive window exceeded')
+        self.recv_credit -= len(payload)
+        self.queued_bytes += len(payload)
+        # Coalesce tiny frames to bound object count as well as payload bytes.
+        if self.queue and len(self.queue[-1]) + len(payload) <= MAX_PAYLOAD_SIZE:
+            self.queue[-1].extend(payload)
+        else:
+            self.queue.append(bytearray(payload))
+        self.ready.set()
+
+    def update(self, payload):
+        if len(payload) != 4:
+            raise FrameProtocolError('invalid WINDOW_UPDATE length')
+        amount = struct.unpack('>I', payload)[0]
+        if not amount or self.send_credit + amount > FLOW_WINDOW:
+            raise FrameProtocolError('invalid WINDOW_UPDATE credit')
+        self.send_credit += amount
+        self.credit_event.set()
+
+    def eof(self):
+        self.remote_eof = True
+        self.ready.set()
+        self.credit_event.set()
+
+    def abort(self):
+        self.closed = True
+        self.queue.clear()
+        self.queued_bytes = 0
+        self.ready.set()
+        self.credit_event.set()
+        if self.task and self.task is not asyncio.current_task():
+            self.task.cancel()
+
+    def attach(self, writer):
+        if self.task is not None or self.closed:
+            raise RuntimeError('invalid flow attach')
+        self.writer = writer
+        self.task = asyncio.create_task(self._deliver())
+
+    async def send(self, data):
+        offset = 0
+        while offset < len(data):
+            while not self.send_credit and not self.closed and not self.remote_eof:
+                self.credit_event.clear()
+                await self.credit_event.wait()
+            if self.closed or self.remote_eof:
+                return False
+            n = min(self.send_credit, len(data)-offset, MAX_PAYLOAD_SIZE)
+            self.send_credit -= n
+            if not await self.send_frame(FRAME_DATA, self.channel_id, data[offset:offset+n]):
+                return False
+            offset += n
+            # Cooperatively schedule even when write/drain completes synchronously.
+            await asyncio.sleep(0)
+        return True
+
+    async def _deliver(self):
+        delivered = 0
+        try:
+            while not self.closed:
+                if not self.queue:
+                    if self.remote_eof:
+                        await self.close_local(False)
+                        return
+                    self.ready.clear()
+                    await self.ready.wait()
+                    continue
+                payload = self.queue.popleft()
+                self.writer.write(payload)
+                await self.writer.drain()
+                self.queued_bytes -= len(payload)
+                delivered += len(payload)
+                if not self.remote_eof and (delivered >= FLOW_UPDATE_THRESHOLD or self.recv_credit <= FLOW_UPDATE_THRESHOLD):
+                    self.recv_credit += delivered
+                    if not await self.send_frame(FRAME_WINDOW_UPDATE, self.channel_id, struct.pack('>I', delivered)):
+                        await self.close_local(False)
+                        return
+                    delivered = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning('Flow delivery failed ch=%s error=%s', self.channel_id, type(exc).__name__)
+            await self.close_local(True)
+
 
 
 def make_connect_payload(host: str, port: int) -> bytes:
@@ -983,8 +1110,8 @@ class TunnelConfig:
     adaptive_connections: bool = False
     min_connections: int = 2
     max_connections: int = 16
-    scale_up_active_channels: int = 2
-    scale_up_bytes_per_second: int = 131072
+    scale_up_active_channels: int = 2  # channels per target session
+    scale_up_bytes_per_second: int = 131072  # accepted for legacy config; no longer triggers scale-up
     scale_down_idle_seconds: float = 300.0
     scale_down_noise_bytes: int = 65536
     scale_down_noise_window_seconds: float = 300.0
@@ -1031,6 +1158,7 @@ class TransportConfig:
     tcp_nodelay: bool = True
     tcp_keepalive: bool = True
     pending_buffer_limit: int = 1048576
+    reverse_flow_control: bool = True
 
 
 @dataclass
@@ -1440,7 +1568,7 @@ def build_performance_config(config_data: dict) -> PerformanceConfig:
 
 
 def build_transport_config(config_data: dict) -> TransportConfig:
-    """Build transport tuning config without changing the wire protocol."""
+    """Build transport tuning; reverse FC1 is negotiated independently."""
     transport_conf = (config_data or {}).get('transport', {}) or {}
     performance = build_performance_config(config_data)
     if performance.profile == 'compatibility':
@@ -1504,6 +1632,7 @@ def build_transport_config(config_data: dict) -> TransportConfig:
             transport_conf.get('pending_buffer_limit'), defaults['pending_buffer_limit'],
             'transport.pending_buffer_limit', minimum=65536
         ),
+        reverse_flow_control=_as_bool(transport_conf.get('reverse_flow_control'), True, 'transport.reverse_flow_control'),
     )
 
 

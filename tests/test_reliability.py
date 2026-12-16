@@ -102,7 +102,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(channel.connected)
         self.assertTrue(tunnel.connected)
 
-    async def test_round_robin_on_equal_load(self):
+    async def test_warm_session_on_equal_load(self):
         pool = ReverseSessionPool()
         for _ in range(3):
             t = TunnelClient(ClientConfig())
@@ -115,7 +115,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             selections.append(pool.channel_to_session[cid])
             await pool.cleanup_channel(cid)
-        self.assertEqual(selections, [1, 2, 3, 1, 2, 3])
+        self.assertEqual(selections, [1, 1, 1, 1, 1, 1])
 
     async def test_reverse_slow_connect_does_not_block_data_or_keepalive(self):
         session = ReverseExitSession(None, FakeWriter(), ReverseDialConfig())
@@ -259,6 +259,50 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         for writer in dialer.session_writers.values():
             self.assertIn('rtt_us', tcp_diagnostics(writer))
         self.assertEqual(dialer.session_disconnects, 0)
+
+
+    async def test_reverse_bidirectional_credit_and_checksum(self):
+        data = DATA * 2 + b'final-tail'
+        async def echo_target(reader, writer):
+            try:
+                payload = await asyncio.wait_for(reader.readexactly(len(data)), 10)
+                self.assertEqual(hashlib.sha256(payload).digest(), hashlib.sha256(data).digest())
+                for i in range(0, len(payload), 65535):
+                    writer.write(payload[i:i+65535])
+                    await writer.drain()
+            finally:
+                await close_writer(writer)
+        target_port = await self.listen(echo_target)
+        access = ReverseAccessListener(ReverseListenConfig(listen_host='::1', auth_username='test',
+            auth_secret=self.secret, allowed_dialer_ips=['::1'], tls=ReverseListenTLSConfig(
+                domain='localhost', cert_file=self.cert, key_file=self.key)), '127.0.0.1', 0)
+        port = await self.listen(access.handle_dialer, '::1')
+        socks_port = await self.listen(SOCKS5Server(access.session_pool).handle_client)
+        dialer = ReverseDialer(ReverseDialConfig(access_host='::1', access_port=port,
+            tls_server_name='localhost', auth_username='test', auth_secret=self.secret,
+            tls=ReverseDialTLSConfig(verify_mode='private-ca', ca_cert=self.cert)),
+            metrics_config=MetricsConfig(enabled=False))
+        self.tasks.append(asyncio.create_task(dialer.connect_once(1)))
+        for _ in range(200):
+            if access.session_pool.sessions: break
+            await asyncio.sleep(0.02)
+        self.assertEqual(len(access.session_pool.sessions), 1)
+        self.tunnels.extend(access.session_pool.sessions.values())
+        self.assertTrue(self.tunnels[-1].flow_control)
+        reader, writer = await asyncio.open_connection('127.0.0.1', socks_port)
+        try:
+            writer.write(b'\x05\x01\x00'); await writer.drain()
+            self.assertEqual(await reader.readexactly(2), b'\x05\x00')
+            writer.write(b'\x05\x01\x00\x01\x7f\x00\x00\x01' + target_port.to_bytes(2,'big'))
+            await writer.drain()
+            self.assertEqual((await reader.readexactly(10))[1], 0)
+            for i in range(0, len(data), 65535):
+                writer.write(data[i:i+65535]); await writer.drain()
+            received = await asyncio.wait_for(reader.readexactly(len(data)), 10)
+            self.assertEqual(hashlib.sha256(received).digest(), hashlib.sha256(data).digest())
+            self.assertEqual(await asyncio.wait_for(reader.read(1), 3), b'')
+        finally:
+            await close_writer(writer)
 
 
 if __name__ == '__main__':
