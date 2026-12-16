@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Client - Fast Binary Mode
 
-Version: 1.3.2
+Version: 1.3.3
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -29,7 +29,7 @@ from common import (
     ActiveFrameBuffer,
     ChannelFlow, FRAME_WINDOW_UPDATE, FLOW_MAX_CHANNELS,
     _as_bool,
-    tcp_diagnostics,
+    tcp_diagnostics, FairFrameSender, PayloadPressure, tune_reverse_socket, reverse_selection_key, TCPIntervalStats, fair_sender_summary,
     ClientConfig,
     CONTROL_CHANNEL_ID,
     FRAME_CLOSE,
@@ -141,6 +141,8 @@ class TunnelClient:
         self.session_pool = None
         self.session_stats = None
         self.flow_control = False
+        self.fair_sender = None
+        self.payload_pressure = PayloadPressure()
         self.flows = {}
 
     async def connect(self) -> bool:
@@ -371,7 +373,8 @@ class TunnelClient:
                     if channel_id in self.flows:
                         raise FrameProtocolError("duplicate CONNECT_OK")
                     self.flows[channel_id] = ChannelFlow(channel_id, self.send_frame,
-                        lambda notify: self._finish_flow(channel_id, notify))
+                        lambda notify: self._finish_flow(channel_id, notify),
+                        fair=self.transport_config.reverse_fair_scheduling)
                 self.connect_results[channel_id] = True
                 self.connect_events[channel_id].set()
             else:
@@ -393,6 +396,8 @@ class TunnelClient:
                 flow.update(payload)
 
         elif frame_type == FRAME_DATA:
+            if self.flow_control and self.transport_config.reverse_load_aware_selection:
+                self.payload_pressure.add(len(payload))
             if self.flow_control:
                 flow = self.flows.get(channel_id)
                 if flow:
@@ -443,7 +448,16 @@ class TunnelClient:
             self.keepalive_ack_event.set()
 
     async def send_frame(self, frame_type: int, channel_id: int, payload: bytes = b'') -> bool:
-        """Send frame to server."""
+        """Send frame to server, fairly scheduled for negotiated reverse FC1."""
+        if self.flow_control and self.transport_config.reverse_fair_scheduling:
+            if not self.connected or not self.writer:
+                return False
+            if self.fair_sender is None:
+                self.fair_sender = FairFrameSender(self._send_frame_raw)
+            return await self.fair_sender.send(frame_type, channel_id, payload)
+        return await self._send_frame_raw(frame_type, channel_id, payload)
+
+    async def _send_frame_raw(self, frame_type, channel_id, payload):
         if not self.connected or not self.writer:
             return False
         async with self.write_lock:
@@ -453,6 +467,8 @@ class TunnelClient:
             try:
                 frame = encode_frame(frame_type, channel_id, payload)
                 writer.write(frame)
+                if self.flow_control and self.transport_config.reverse_load_aware_selection and frame_type == FRAME_DATA:
+                    self.payload_pressure.add(len(payload))
                 if self.session_stats:
                     self.session_stats.bytes_out += len(frame)
                     self.session_stats.last_write = time.time()
@@ -649,6 +665,9 @@ class TunnelClient:
     async def disconnect(self):
         """Disconnect and cleanup."""
         self.connected = False
+        if self.fair_sender is not None:
+            await self.fair_sender.close()
+            self.fair_sender = None
         for cid, event in self.connect_events.items():
             self.connect_results[cid] = False
             event.set()
@@ -776,7 +795,7 @@ class ReverseSessionPool:
             ]
             if not candidates:
                 return 0, None
-            _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
+            _, session_id, tunnel = min(candidates, key=lambda item: reverse_selection_key(*item))
             return session_id, tunnel
 
     async def _allocate_channel_id_locked(self) -> int:
@@ -842,7 +861,7 @@ class ReverseSessionPool:
                 if not candidates:
                     logger.warning("No healthy reverse tunnel session available for CONNECT destination=[redacted]")
                     return 0, False
-                _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
+                _, session_id, tunnel = min(candidates, key=lambda item: reverse_selection_key(*item))
                 try:
                     channel_id = await self._allocate_channel_id_locked()
                 except RuntimeError as e:
@@ -858,7 +877,19 @@ class ReverseSessionPool:
                 active_count = stat.active_channels
 
             logger.info(f"Assigned channel {channel_id} to reverse session {session_id} active_channels={active_count}")
-            returned_channel_id, success = await tunnel.open_channel(host, port, channel_id=channel_id)
+            try:
+                returned_channel_id, success = await tunnel.open_channel(host, port, channel_id=channel_id)
+            except asyncio.CancelledError:
+                # No dangling reservation when a SOCKS caller is cancelled while
+                # waiting for CONNECT (including the pre-registration window).
+                try:
+                    await asyncio.wait_for(tunnel.cleanup_channel(channel_id), 3.0)
+                except (asyncio.TimeoutError, OSError):
+                    logger.warning("Cancelled CONNECT cleanup failed ch=%s", channel_id)
+                finally:
+                    async with self.lock:
+                        self._forget_channel_locked(channel_id)
+                raise
             if success:
                 return returned_channel_id, True
 
@@ -1112,6 +1143,8 @@ class ReverseAccessListener:
             tunnel.writer = writer
             tunnel.connected = True
             tunnel._apply_socket_options()
+            options = tune_reverse_socket(writer, self.transport_config)
+            logger.info("Reverse access socket tuning: %s", options)
             session_id = await self.session_pool.add_session(tunnel)
 
             logger.info(f"Reverse tunnel session {session_id} authenticated: {peer_str} flow={negotiated} tcp={tcp_diagnostics(writer)}")
@@ -1188,6 +1221,7 @@ class ReverseAccessListener:
         if not (self.metrics_config.enabled and self.logging_config.log_metrics):
             return
         interval = max(1.0, float(self.metrics_config.log_interval or 30.0))
+        tcp_intervals = TCPIntervalStats()
         while True:
             await asyncio.sleep(interval)
             active_sessions, stats = await self.session_pool.snapshot()
@@ -1214,6 +1248,8 @@ class ReverseAccessListener:
                         f"session{stat.session_id}_bytes_out={stat.bytes_out} "
                         f"session{stat.session_id}_failures={stat.failure_count}"
                     )
+            parts.extend(f"{k}={v}" for k, v in tcp_intervals.update({sid:t.writer for sid,t in self.session_pool.sessions.items() if t.writer}).items())
+            parts.extend(f"{k}={v}" for k,v in fair_sender_summary(self.session_pool.sessions.values()).items())
             logger.info(" ".join(parts))
 
 

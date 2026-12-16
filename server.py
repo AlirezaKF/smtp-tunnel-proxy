@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Server - Fast Binary Mode
 
-Version: 1.3.2
+Version: 1.3.3
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from common import (
     ActiveFrameBuffer,
     ChannelFlow, FRAME_WINDOW_UPDATE, FLOW_MAX_CHANNELS,
-    tcp_diagnostics,
+    tcp_diagnostics, FairFrameSender, tune_reverse_socket, TCPIntervalStats, fair_sender_summary,
     MetricsConfig,
     build_metrics_config,
     CONTROL_CHANNEL_ID,
@@ -593,6 +593,7 @@ class ReverseExitSession:
         self.connected = True
         self.stats_callback = stats_callback
         self.flow_control = flow_control
+        self.fair_sender = None
         self.flows = {}
 
     async def run(self):
@@ -681,7 +682,8 @@ class ReverseExitSession:
                 self.channels[channel_id] = channel
                 if self.flow_control:
                     flow = ChannelFlow(channel_id, self._send_frame,
-                        lambda notify: self._finish_flow(channel, notify))
+                        lambda notify: self._finish_flow(channel, notify),
+                        fair=self.transport_config.reverse_fair_scheduling)
                     self.flows[channel_id] = flow
                     flow.attach(writer)
                 if self.stats_callback:
@@ -766,7 +768,16 @@ class ReverseExitSession:
                 await self._close_channel(channel)
 
     async def _send_frame(self, frame_type: int, channel_id: int, payload: bytes = b''):
-        if self.writer.is_closing():
+        if self.flow_control and self.transport_config.reverse_fair_scheduling:
+            if not self.connected or self.writer.is_closing():
+                return False
+            if self.fair_sender is None:
+                self.fair_sender = FairFrameSender(self._send_frame_raw)
+            return await self.fair_sender.send(frame_type, channel_id, payload)
+        return await self._send_frame_raw(frame_type, channel_id, payload)
+
+    async def _send_frame_raw(self, frame_type, channel_id, payload):
+        if not self.connected or self.writer.is_closing():
             return False
         try:
             async with self.write_lock:
@@ -816,6 +827,10 @@ class ReverseExitSession:
         logger.info(f"[reverse session {self.session_id}] channel close ch={channel.channel_id}")
 
     async def _cleanup(self):
+        self.connected = False
+        if self.fair_sender is not None:
+            await self.fair_sender.close()
+            self.fair_sender = None
         pending = list(self.connect_tasks.values())
         for task in pending:
             task.cancel()
@@ -856,6 +871,7 @@ class ReverseDialer:
         self.transport_config = transport_config or TransportConfig()
         self.metrics_config = metrics_config or MetricsConfig()
         self.session_writers = {}
+        self.session_handlers = {}
         self.session_disconnects = 0
         self.session_tasks: Dict[int, asyncio.Task] = {}
         self.connecting_sessions: Set[int] = set()
@@ -1043,6 +1059,7 @@ class ReverseDialer:
         if self.session_connected_since.pop(session_id, None) is not None:
             self.session_disconnects += 1
         self.session_writers.pop(session_id, None)
+        self.session_handlers.pop(session_id, None)
         self.session_active_channels[session_id] = 0
         for key in [key for key in self.channel_stats if key[0] == session_id]:
             self.channel_stats.pop(key, None)
@@ -1401,13 +1418,13 @@ class ReverseDialer:
                 asyncio.open_connection(self.reverse_config.access_host, self.reverse_config.access_port),
                 timeout=30.0,
             )
-        finally:
-            self.connecting_sessions.discard(session_id)
-        apply_socket_options(writer, self.transport_config)
-        try:
+            apply_socket_options(writer, self.transport_config)
             negotiated = await self._smtp_handshake(reader, writer)
             if not negotiated:
                 raise ConnectionError("reverse SMTP/TLS/auth handshake failed")
+            options = tune_reverse_socket(writer, self.transport_config)
+            logger.info("Reverse exit socket tuning: %s", options)
+            self.connecting_sessions.discard(session_id)
             logger.info(f"Reverse dial session {session_id} authenticated")
             session = ReverseExitSession(
                 reader,
@@ -1422,15 +1439,18 @@ class ReverseDialer:
             )
             self.record_session_connected(session_id)
             self.session_writers[session_id] = writer
+            self.session_handlers[session_id] = session
             logger.info("Reverse exit session=%s flow=%s tcp=%s", session_id, negotiated, tcp_diagnostics(writer))
             await session.run()
         finally:
+            self.connecting_sessions.discard(session_id)
             self.record_session_disconnected(session_id)
-            try:
-                writer.close()
-                await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
-            except Exception:
-                pass
+            if writer is not None:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+                except Exception:
+                    pass
 
     async def run_session_forever(self, session_id: int):
         initial = max(0.1, float(self.tunnel_config.reconnect_initial_delay or 2.0))
@@ -1465,12 +1485,17 @@ class ReverseDialer:
             return
         previous = self.total_user_bytes()
         last = time.monotonic()
+        tcp_intervals = TCPIntervalStats()
+        tcp_intervals.update(self.session_writers)
         while True:
             await asyncio.sleep(self.metrics_config.log_interval)
             now = time.monotonic()
             current = self.total_user_bytes()
-            logger.info("%s user_total_mbps=%.3f", self.status_line(),
-                        (current - previous) * 8 / max(now - last, 0.001) / 1e6)
+            tcp_summary = tcp_intervals.update(self.session_writers)
+            tcp_summary.update(fair_sender_summary(self.session_handlers.values()))
+            logger.info("%s user_total_mbps=%.3f %s", self.status_line(),
+                        (current - previous) * 8 / max(now - last, 0.001) / 1e6,
+                        " ".join(f"{k}={v}" for k,v in tcp_summary.items()))
             previous, last = current, now
             if self.metrics_config.verbose:
                 for sid, writer in list(self.session_writers.items()):

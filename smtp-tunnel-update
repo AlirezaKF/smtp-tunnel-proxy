@@ -1,5 +1,5 @@
 #!/bin/bash
-# SMTP Tunnel Proxy - code-only staged update, Version: 1.3.2
+# SMTP Tunnel Proxy - code-only staged update, Version: 1.3.3
 set -Eeuo pipefail
 umask 077
 INSTALL_DIR=/opt/smtp-tunnel

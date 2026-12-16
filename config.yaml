@@ -136,6 +136,10 @@ transport:
   tcp_nodelay: true
   tcp_keepalive: true
   reverse_flow_control: true  # FC1 only when both reverse peers support and enable it
+  reverse_fair_scheduling: true
+  reverse_load_aware_selection: false  # experimental; rejected as default in mixed-load benchmarks
+  reverse_notsent_lowat: 262144  # reverse sockets only; 0 leaves OS default
+  reverse_tcp_congestion: system  # e.g. bbr/cubic if installed; no sysctl changes
 
 # ============================================================================
 # SMTP Compatibility Configuration - Optional

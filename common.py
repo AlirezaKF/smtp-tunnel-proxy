@@ -2,7 +2,7 @@
 SMTP Tunnel - Common Protocol and Utilities
 Shared components for both client and server.
 
-Version: 1.3.2
+Version: 1.3.3
 """
 
 import struct
@@ -13,6 +13,7 @@ import hmac
 import os
 import base64
 import time
+import math
 import ssl
 import socket
 import sys
@@ -33,7 +34,7 @@ logger = logging.getLogger('smtp-tunnel-common')
 
 
 def tcp_diagnostics(writer) -> dict:
-    """Best-effort Linux TCP_INFO, local sender only; never affects routing."""
+    """Best-effort Linux TCP_INFO; sender counters describe the local direction only."""
     if not sys.platform.startswith('linux') or not hasattr(socket, 'TCP_INFO'):
         return {}
     try:
@@ -187,6 +188,276 @@ def parse_frame_header(data: bytes) -> Tuple[int, int, int]:
     return frame_type, channel_id, payload_len
 
 
+# Local scheduling only: no changes to FC1 framing or the implicit credit window.
+FAIR_DATA_QUANTUM = 16384
+
+
+class FairFrameSender:
+    """One writer per reverse session; FIFO per channel, round robin across channels.
+
+    A caller waits for its frame to be written/drained. At most 128 submitted
+    frames are admitted (normal FC1 has <=16 data producers); cancellation
+    discards a frame not yet started. A bounded control burst protects CONNECT,
+    CLOSE and credit updates without starving queued DATA. Control cannot jump
+    over earlier DATA on the same channel. No retransmission or replay here.
+    """
+    def __init__(self, write_frame):
+        self.write_frame = write_frame
+        self.queues = {}
+        self.slots = asyncio.Semaphore(128)
+        self.task = None
+        self.closed = False
+        self.control_streak = 0
+        self.queued_bytes = 0
+        self.peak_queued_bytes = 0
+        self.max_wait_ms = 0.0
+        self.max_write_ms = 0.0
+        self.frames_written = 0
+
+    async def send(self, frame_type, channel_id, payload):
+        if self.closed:
+            return False
+        try:
+            validate_frame_header(frame_type, channel_id, len(payload))
+        except FrameProtocolError:
+            return False
+        async with self.slots:
+            if self.closed:
+                return False
+            fut = asyncio.get_running_loop().create_future()
+            self.queues.setdefault(channel_id, deque()).append(
+                (frame_type, payload, fut, time.monotonic()))
+            self.queued_bytes += len(payload) + FRAME_HEADER_SIZE
+            self.peak_queued_bytes = max(self.peak_queued_bytes, self.queued_bytes)
+            if self.task is None:
+                self.task = asyncio.create_task(self._run())
+            try:
+                return await fut
+            except asyncio.CancelledError:
+                # Remove a cancelled queued frame now, even when the writer is
+                # blocked. Otherwise repeated cancel/re-submit could bypass
+                # the queue bound by releasing semaphore slots prematurely.
+                q = self.queues.get(channel_id)
+                if q is not None:
+                    for item in q:
+                        if item[2] is fut:
+                            q.remove(item)
+                            self.queued_bytes -= len(payload) + FRAME_HEADER_SIZE
+                            break
+                    if not q:
+                        self.queues.pop(channel_id, None)
+                raise
+
+    def _take(self):
+        # Dict insertion order is the round-robin order; put serviced channels
+        # at the tail. Skip cancelled heads before selecting a control frame.
+        for cid in list(self.queues):
+            q = self.queues[cid]
+            while q and q[0][2].cancelled():
+                _, payload, _, _ = q.popleft()
+                self.queued_bytes -= len(payload) + FRAME_HEADER_SIZE
+            if not q:
+                self.queues.pop(cid)
+        if not self.queues:
+            return None
+        first = next(iter(self.queues))
+        data = next((cid for cid, q in self.queues.items() if q[0][0] == FRAME_DATA), None)
+        control = next((cid for cid, q in self.queues.items() if q[0][0] != FRAME_DATA), None)
+        if control is not None and (self.control_streak < 4 or data is None):
+            cid = control
+            self.control_streak = min(4, self.control_streak + 1)
+        elif data is not None:
+            cid = data
+            self.control_streak = 0
+        else:
+            cid = first
+        q = self.queues.pop(cid)
+        frame_type, payload, fut, queued_at = q.popleft()
+        if q:
+            self.queues[cid] = q
+        self.queued_bytes -= len(payload) + FRAME_HEADER_SIZE
+        self.max_wait_ms = max(self.max_wait_ms, (time.monotonic()-queued_at)*1000)
+        return frame_type, cid, payload, fut
+
+    async def _run(self):
+        current = None
+        try:
+            while not self.closed:
+                current = self._take()
+                if current is None:
+                    return
+                kind, cid, payload, fut = current
+                started = time.monotonic()
+                ok = await self.write_frame(kind, cid, payload)
+                self.max_write_ms = max(self.max_write_ms, (time.monotonic()-started)*1000)
+                if ok:
+                    self.frames_written += 1
+                if not fut.done():
+                    fut.set_result(bool(ok))
+                current = None
+                if not ok:
+                    # The underlying writer handles session failure. A malformed
+                    # caller frame must not leave any queued waiters hung.
+                    self.closed = True
+                    return
+                # drain() can complete synchronously; admit other producers.
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('Reverse fair frame writer failed')
+            self.closed = True
+        finally:
+            if current is not None and not current[3].done():
+                current[3].set_result(False)
+            if self.closed or self.queues:
+                self._fail_pending()
+            self.task = None
+
+    def _fail_pending(self):
+        for q in self.queues.values():
+            for _, _, fut, _ in q:
+                if not fut.done():
+                    fut.set_result(False)
+        self.queues.clear()
+        self.queued_bytes = 0
+
+    async def close(self):
+        self.closed = True
+        self._fail_pending()
+        task = self.task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+
+def tune_reverse_socket(writer, config):
+    """Only reverse tunnel sockets, never destination sockets or global sysctl.
+
+    TCP_NOTSENT_LOWAT limits unsent backlog, not congestion window or bytes in
+    flight. Kernel/OS support is optional; report actual effective values.
+    """
+    sock = writer.get_extra_info('socket')
+    if sock is None:
+        return {}
+    effective = {}
+    for name, value in (('TCP_NOTSENT_LOWAT', config.reverse_notsent_lowat),
+                        ('TCP_CONGESTION', config.reverse_tcp_congestion)):
+        option = getattr(socket, name, None)
+        if option is None:
+            if value not in (0, 'system'):
+                logger.warning('Reverse socket option %s unavailable', name)
+            continue
+        try:
+            if name == 'TCP_NOTSENT_LOWAT' and value:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+            elif name == 'TCP_CONGESTION' and value != 'system':
+                sock.setsockopt(socket.IPPROTO_TCP, option, value.encode('ascii'))
+        except (OSError, ValueError, AttributeError) as exc:
+            logger.warning('Reverse socket option %s=%s not applied: %s; reading actual setting', name, value, type(exc).__name__)
+        try:
+            if name == 'TCP_NOTSENT_LOWAT':
+                effective['notsent_lowat'] = sock.getsockopt(socket.IPPROTO_TCP, option) & 0xffffffff
+            else:
+                effective['congestion'] = sock.getsockopt(socket.IPPROTO_TCP, option, 32).split(b'\x00',1)[0].decode('ascii')
+        except (OSError, ValueError, AttributeError):
+            pass
+    return effective
+
+
+def fair_sender_summary(sessions):
+    """Aggregate lifetime high-water marks of currently live session senders."""
+    senders = [s.fair_sender for s in sessions if getattr(s, 'fair_sender', None) is not None]
+    return dict(fair_senders=len(senders),fair_queued_bytes=sum(s.queued_bytes for s in senders),
+                fair_queue_peak_bytes=max((s.peak_queued_bytes for s in senders), default=0),
+                fair_queue_wait_max_ms=round(max((s.max_wait_ms for s in senders), default=0),2),
+                fair_write_drain_max_ms=round(max((s.max_write_ms for s in senders), default=0),2))
+
+
+def reverse_selection_key(occupancy, sid, tunnel):
+    """Bounded load penalty for new channels only; never migrate active TCP flows.
+
+    At the access side we can observe local sender queue and local receive
+    backpressure, not the remote sender's delivery rate. A low idle delivery
+    rate is NOT a quality signal. Preserve warm/least-occupied tie breaking.
+    """
+    config = tunnel.transport_config
+    if not tunnel.flow_control or not config.reverse_load_aware_selection or not tunnel.writer:
+        return occupancy, sid
+    info = tcp_diagnostics(tunnel.writer)
+    pending = info.get('notsent_bytes',0) + info.get('write_buffer',0)
+    pending += sum(f.queued_bytes for f in tunnel.flows.values())
+    sender = getattr(tunnel, 'fair_sender', None)
+    if sender is not None:
+        pending += sender.queued_bytes
+    recent = tunnel.payload_pressure.value()
+    penalty = min(8, pending // (128*1024) + int(recent) // (256*1024))
+    return occupancy + penalty, sid
+
+
+class PayloadPressure:
+    """Short-lived load signal based on actual DATA, not stale TCP delivery rate.
+
+    The decay is 0.5 s and the score is capped at 2 MiB. It is only a routing
+    heuristic for new channels; it cannot measure path capacity or remote loss.
+    """
+    def __init__(self):
+        self.updated = time.monotonic()
+        self.bytes = 0.0
+
+    def value(self, now=None):
+        now = time.monotonic() if now is None else now
+        return self.bytes * math.exp(-max(0.0, now-self.updated)/0.5)
+
+    def add(self, n):
+        now = time.monotonic()
+        self.bytes = min(2*1024*1024, self.value(now)+n)
+        self.updated = now
+
+
+class TCPIntervalStats:
+    """Sample matching socket lifetimes only. Ignore counter resets/new sockets.
+
+    Counters are local TCP sender bytes, not packet-loss estimates. Sampling
+    cannot recover counters for sockets closed between intervals.
+    """
+    def __init__(self):
+        self.previous = {}
+
+    def update(self, writers):
+        current = {}
+        for sid, writer in writers.items():
+            info = tcp_diagnostics(writer)
+            if info:
+                current[(sid, writer)] = info
+        sent = retrans = rwnd = sndbuf = matched = 0
+        rtts = []
+        for key, info in current.items():
+            if 'rtt_us' in info:
+                rtts.append(info['rtt_us'])
+            old = self.previous.get(key)
+            if not old:
+                continue
+            names = ('bytes_sent','bytes_retrans')
+            if not all(n in old and n in info and info[n] >= old[n] for n in names):
+                continue
+            matched += 1
+            sent += info['bytes_sent']-old['bytes_sent']
+            retrans += info['bytes_retrans']-old['bytes_retrans']
+            rwnd += max(0,info.get('rwnd_limited_us',0)-old.get('rwnd_limited_us',0))
+            sndbuf += max(0,info.get('sndbuf_limited_us',0)-old.get('sndbuf_limited_us',0))
+        self.previous = current
+        rtts.sort()
+        median = (rtts[(len(rtts)-1)//2]+rtts[len(rtts)//2])/2000 if rtts else 0.0
+        return dict(tcp_sampled=len(current),tcp_matched=matched,tcp_sent_delta=sent,
+                    tcp_retrans_delta=retrans,tcp_retrans_pct=round(100*retrans/sent,2) if sent else None,
+                    tcp_rtt_median_ms=round(median,2),tcp_rwnd_limited_delta_us=rwnd,
+                    tcp_sndbuf_limited_delta_us=sndbuf,
+                    tcp_max_notsent=max((v.get('notsent_bytes',0) for v in current.values()),default=0),
+                    tcp_max_write_buffer=max((v.get('write_buffer',0) for v in current.values()),default=0))
+
+
 class ChannelFlow:
     """Bounded, credit-based independent receive worker for negotiated reverse channels.
 
@@ -194,7 +465,8 @@ class ChannelFlow:
     after local write/drain. CLOSE is ordered after all prior DATA, not after a
     blocking wait in the shared frame receiver. No background drain per writer.
     """
-    def __init__(self, channel_id, send_frame, close_local):
+    def __init__(self, channel_id, send_frame, close_local, fair=False):
+        self.frame_size = FAIR_DATA_QUANTUM if fair else MAX_PAYLOAD_SIZE
         self.channel_id = channel_id
         self.send_frame = send_frame
         self.close_local = close_local
@@ -259,7 +531,7 @@ class ChannelFlow:
                 await self.credit_event.wait()
             if self.closed or self.remote_eof:
                 return False
-            n = min(self.send_credit, len(data)-offset, MAX_PAYLOAD_SIZE)
+            n = min(self.send_credit, len(data)-offset, self.frame_size)
             self.send_credit -= n
             if not await self.send_frame(FRAME_DATA, self.channel_id, data[offset:offset+n]):
                 return False
@@ -1159,6 +1431,10 @@ class TransportConfig:
     tcp_keepalive: bool = True
     pending_buffer_limit: int = 1048576
     reverse_flow_control: bool = True
+    reverse_fair_scheduling: bool = True
+    reverse_load_aware_selection: bool = False
+    reverse_notsent_lowat: int = 262144
+    reverse_tcp_congestion: str = "system"
 
 
 @dataclass
@@ -1599,6 +1875,10 @@ def build_transport_config(config_data: dict) -> TransportConfig:
             'pending_buffer_limit': 1048576,
         }
 
+    congestion = transport_conf.get("reverse_tcp_congestion", "system")
+    if not isinstance(congestion, str) or not 1 <= len(congestion) <= 15 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in congestion):
+        raise ValueError("transport.reverse_tcp_congestion must be system or a Linux congestion algorithm name")
+
     return TransportConfig(
         read_chunk_size=_as_int(
             transport_conf.get('read_chunk_size'), defaults['read_chunk_size'],
@@ -1633,6 +1913,10 @@ def build_transport_config(config_data: dict) -> TransportConfig:
             'transport.pending_buffer_limit', minimum=65536
         ),
         reverse_flow_control=_as_bool(transport_conf.get('reverse_flow_control'), True, 'transport.reverse_flow_control'),
+        reverse_fair_scheduling=_as_bool(transport_conf.get('reverse_fair_scheduling'), True, 'transport.reverse_fair_scheduling'),
+        reverse_load_aware_selection=_as_bool(transport_conf.get('reverse_load_aware_selection'), False, 'transport.reverse_load_aware_selection'),
+        reverse_notsent_lowat=_as_int(transport_conf.get('reverse_notsent_lowat'), 262144, 'transport.reverse_notsent_lowat', minimum=0, maximum=4194304),
+        reverse_tcp_congestion=congestion,
     )
 
 

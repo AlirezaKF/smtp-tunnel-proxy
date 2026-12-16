@@ -1040,3 +1040,47 @@ Reverse peers negotiate FC1 after authenticated TLS. It provides an independent 
 Adaptive scale-up now requires real active channels to exceed `target * scale_up_active_channels` and all target sessions to be connected. `scale_up_bytes_per_second` remains accepted for backward-compatible configuration but no longer causes scale-up. Equal-occupancy selection prefers the earlier established healthy session instead of rotating on each request; this is not quality-aware routing. Existing pool bounds remain unchanged by the updater. For a constrained path, consider explicitly configuring a smaller adaptive range (e.g. 2–6) after checking demand. The per-session FC1 limit may reject bursts exceeding available channel capacity.
 
 Additional Linux TCP_INFO fields are diagnostic only. Run `python -m unittest discover -s tests -v`, `bash tests/test_update.sh`, and `python tests/benchmark_delay.py --repo "$PWD" --delay-ms 90 --cap-mbps 40`. The delay relay splits TCP connections and does not model kernel packet loss or real WAN congestion control. See the release test report; no WAN throughput improvement is claimed.
+
+## 1.3.3 — latency-oriented release candidate
+
+Reverse FC1 uses a single bounded per-session frame scheduler, 16 KiB DATA
+quanta, per-channel FIFO ordering, round-robin service, and a bounded control
+burst. TCP_NOTSENT_LOWAT (256 KiB by default, reverse sockets only) limits
+unsent backlog without changing global TCP buffers or congestion control.
+Existing configs keep their explicit pool limits and TLS/authentication;
+normal mode and the FC1 wire protocol remain unchanged.
+
+New optional transport settings (omitting them selects the tested defaults):
+
+```yaml
+transport:
+  reverse_fair_scheduling: true
+  reverse_load_aware_selection: false
+  reverse_notsent_lowat: 262144
+  reverse_tcp_congestion: system
+```
+
+Load-aware placement is experimental and **disabled by default**: the tested
+heuristic reduced some median delays but regressed worst-case latency and
+mixed upload/download throughput. Do not enable it in production on the basis
+of this benchmark. The socket congestion option selects an installed Linux
+algorithm only for the outer reverse connection; unsupported values produce a
+warning and the actual setting is logged. `0` for NOTSENT_LOWAT leaves the OS
+setting unchanged. Turning fair scheduling off and using lowat 0 restores the
+old frame scheduling and socket-queue behavior, not every old code path.
+
+Concise metrics include matching-socket TCP interval deltas even when
+`verbose: false`, plus scheduler queue and drain high-water marks. The
+retransmission fraction is local TCP retransmitted bytes / transmitted bytes,
+not packet loss. Newly observed and disappeared sockets are excluded from
+interval deltas; `tcp_matched` indicates coverage. Queue/wait high-water
+marks cover current sender lifetimes, not only the latest interval.
+
+Verification: `python -m unittest discover -s tests -p 'test_*.py' -v`,
+`bash tests/test_update.sh`, and `tests/benchmark_mixed.py` for independent
+real peer processes. The delay/rate relay terminates TCP and its ordered
+pauses are not actual packet loss. The local comparisons support a limited
+latency improvement under some shared-load conditions, not a WAN speed
+increase or an elimination of TCP head-of-line blocking. CUBIC was not
+available in the test kernel. Treat this as a release candidate until the
+actual end-to-end VPN workload confirms a benefit.

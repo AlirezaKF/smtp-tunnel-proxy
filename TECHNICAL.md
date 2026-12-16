@@ -975,3 +975,36 @@ Both client and server use Python's `asyncio` for efficient handling of multiple
 After successful reverse AUTH over TLS, an enabled access advertises `STP-FC1` in the 235 response; an enabled new dialer requests `BINARY FC1`, and the access confirms `299 ... FC1`. Without this mutual agreement both endpoints use legacy framing. Header remains 5 bytes. Type 0x08 is a negotiated channel-scoped WINDOW_UPDATE carrying a positive 4-byte big-endian credit increment. Each endpoint starts with 2 MiB of credit per channel per direction. The receiver decrements credit before queueing and returns credit after local write/drain (typically batched at 256 KiB). A per-channel worker drains queued DATA in order before applying remote CLOSE. Invalid credit/window raises a protocol error; no silently discarded prefix on a valid open stream. No TCP half-close extension is introduced. Limit is 16 active/pending channels per negotiated session, or up to 32 MiB inbound credit-backed queue per session plus Python/transport/kernel buffers. Both ends still share the TLS write lock and underlying TCP ordering. This is not a full fair byte scheduler or TCP loss remedy.
 
 Scale-up is occupancy-driven; no throughput-only expansion. Scale-down retains existing idle behavior. Extra TCP_INFO counters use length-guarded Linux UAPI offsets and are never routing inputs.
+
+## Reverse scheduler (1.3.3 release candidate)
+
+The scheduler is local to an FC1 peer and does not require new frame types or
+handshake capabilities. A ChannelFlow reserves credit for each quantum before
+submission. One coroutine owns the transport writer. Per-channel FIFO heads
+are eligible for round-robin service; at most four control frames can be
+selected consecutively while DATA is pending. Each producer awaits its own
+completion; cancellation removes an unsent item immediately. A session close
+fails pending waiters and cancels the worker. The 128-slot admission bound is
+not a whole-process RAM limit: socket buffers, receive credits, local target
+connections, and waiting producers also consume memory.
+
+TCP_NOTSENT_LOWAT controls unsent bytes, not all in-flight bytes or the total
+kernel send buffer; it cannot bypass a missing TCP segment. Configuration
+`reverse_tcp_congestion` uses TCP_CONGESTION on reverse sockets after the
+handshake, and reports effective options. No sysctl changes, firewall changes,
+WARP changes, or cross-session retransmission are made. Normal mode is not
+scheduled through this new FC1 sender. Existing FC1 still has full-close
+semantics, not a negotiated TCP half-close feature.
+
+The optional placement heuristic observes local queue/backpressure and a
+short-lived payload-pressure score. It does not know the remote sender's
+actual congestion state. Its mixed-workload regression is why the release
+candidate defaults to occupancy-based routing. Adaptive scale thresholds are
+unchanged; the connecting count now covers the full TLS/auth handshake.
+Canceled pending CONNECT reservations are released on the access side.
+
+`tcp_*_delta` metrics are matching-lifetime interval counter deltas. They
+exclude newly seen/reset/closed sockets; ratios are null when no bytes were
+sent. `fair_queue_wait_max_ms` and `fair_write_drain_max_ms` are lifetime
+maxima among live senders; they are not end-to-end application RTT. See tests
+and the release test report for reproducible local evaluation and limitations.
