@@ -230,9 +230,7 @@ logging:
   log_metrics: true
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
+  # Numeric settings inherit performance.profile.
   tcp_nodelay: true
   tcp_keepalive: true
 ```
@@ -319,7 +317,7 @@ performance:
   profile: throughput
 ```
 
-This keeps the same wire protocol but uses larger local socket buffers and less frequent DATA drain calls. If it performs worse on a lossy path, return to `balanced` or test `compatibility`.
+This keeps the same wire protocol. In 1.3.1, `throughput` allows a larger early-DATA buffer and leaves TCP socket autotuning enabled unless explicitly overridden. `balanced` is a conservative baseline; measure on your own path.
 
 Local VPS HTTP baseline test:
 
@@ -424,7 +422,7 @@ curl -fsSL https://raw.githubusercontent.com/AlirezaKF/smtp-tunnel-proxy/main/sc
   --non-interactive
 ```
 
-The migration path only changes the requested reverse port, `tunnel.connections` on reverse-dial when passed, explicitly requested adaptive fields, `performance.profile` when passed, and missing runtime defaults under `metrics`, `logging`, `transport`, and `tunnel.connect_timeout`.
+The migration path only changes the requested reverse port, `tunnel.connections` on reverse-dial when passed, explicitly requested adaptive fields, `performance.profile` when passed, and missing runtime defaults under `metrics`, `logging`, `transport` (TCP flags only), and `tunnel.connect_timeout`. Existing explicit transport overrides are preserved.
 
 You can also use the preset flag in reverse mode:
 
@@ -1024,3 +1022,13 @@ then installation completed. The `scripts/bootstrap.sh` cleanup logic should sti
 # License
 
 See `LICENSE`.
+
+## 1.3.1 reliability update
+
+The binary wire format and reverse TLS verification are unchanged. Normal-mode clients now use system CA verification if no custom CA is provided; a configured missing/invalid CA fails closed. Only explicitly setting `client.allow_insecure_no_ca: true` disables verification in normal mode with no CA configured (unsafe; testing only).
+
+Update from this fork, not the upstream installer. `smtp-tunnel-update` stages a single repository snapshot, checks code and the existing configuration, backs up installed code, and rolls back on a detected restart failure. First replace the old updater from this repository; an old updater may still reference upstream. Use `sudo bash /path/to/new/smtp-tunnel-update --source-dir /path/to/repository` for offline servers, or `--ref COMMIT_SHA` to pin the update. Existing live configuration, credentials, certificates and service files are preserved. Restarting either node interrupts active channels.
+
+For diagnostics, use `metrics.enabled: true`, `metrics.verbose: true` and `metrics.log_interval: 5` on the Exit Node temporarily. `Reverse TCP` reports local sender RTT, cwnd, total retransmissions, application write buffer and local/peer ports; correlate with `Assigned channel` on the Access Node by port (the two nodes allocate session IDs independently). `disconnects` is a process-lifetime counter, including intentional pool stops; `user_total_mbps` measures bytes accepted by the application in both directions, not confirmed TCP delivery. Disable verbose metrics after investigation. Selection is least-active with rotation on ties; no unvalidated throughput claims or automatic loss-based routing.
+
+Regression tests: `python -m unittest discover -s tests -v` from the repository root.

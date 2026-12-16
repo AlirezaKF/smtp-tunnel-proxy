@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Client - Fast Binary Mode
 
-Version: 1.3.0
+Version: 1.3.1
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -27,6 +27,8 @@ from dataclasses import dataclass
 
 from common import (
     ActiveFrameBuffer,
+    _as_bool,
+    tcp_diagnostics,
     ClientConfig,
     CONTROL_CHANNEL_ID,
     FRAME_CLOSE,
@@ -124,6 +126,7 @@ class TunnelClient:
         self.opening_channels: Set[int] = set()
         self.pending_channel_data: Dict[int, List[bytes]] = {}
         self.pending_close_channels: Set[int] = set()
+        self.failed_opening_channels: Set[int] = set()
         self.pending_channel_data_limit = self.transport_config.pending_buffer_limit
         self.next_channel_id = 1
         self.channel_lock = asyncio.Lock()
@@ -132,8 +135,6 @@ class TunnelClient:
         self.connect_results: Dict[int, bool] = {}
 
         self.write_lock = asyncio.Lock()
-        self.drain_state: Dict[int, Tuple[int, float]] = {}
-        self.drain_tasks: Dict[int, asyncio.Task] = {}
         self.keepalive_ack_event = asyncio.Event()
         self.session_id = 0
         self.session_pool = None
@@ -152,6 +153,7 @@ class TunnelClient:
 
             # SMTP Handshake
             if not await self._smtp_handshake():
+                await self.disconnect()
                 return False
 
             self.connected = True
@@ -160,6 +162,7 @@ class TunnelClient:
 
         except Exception as e:
             logger.error(f"Connection failed: {e}")
+            await self.disconnect()
             return False
 
     async def _smtp_handshake(self) -> bool:
@@ -216,21 +219,16 @@ class TunnelClient:
     async def _upgrade_tls(self):
         """Upgrade to TLS."""
         ssl_context = ssl.create_default_context()
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
         if self.ca_cert:
-            if os.path.exists(self.ca_cert):
-                ssl_context.load_verify_locations(self.ca_cert)
-                logger.debug(f"TLS certificate verification enabled with CA: {self.ca_cert}")
-            else:
-                logger.warning(
-                    f"CA certificate configured but not found: {self.ca_cert}; "
-                    "TLS certificate verification is disabled"
-                )
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-        else:
-            logger.warning("No ca_cert configured; TLS certificate verification is disabled")
+            # An explicitly configured but missing/invalid CA must fail closed.
+            ssl_context.load_verify_locations(self.ca_cert)
+        elif self.config.allow_insecure_no_ca:
+            logger.warning("Explicit insecure opt-in: TLS peer verification disabled")
             ssl_context.check_hostname = False
             ssl_context.verify_mode = ssl.CERT_NONE
+        else:
+            logger.debug("TLS verification uses the system trust store")
 
         transport = self.writer.transport
         protocol = self.writer._protocol
@@ -287,49 +285,10 @@ class TunnelClient:
             return False
 
     async def _drain_writer(self, writer: asyncio.StreamWriter, byte_count: int, is_data: bool):
-        if not is_data:
-            await writer.drain()
-            return
-
-        key = id(writer)
-        pending_bytes, last_drain_at = self.drain_state.get(key, (0, time.monotonic()))
-        pending_bytes += byte_count
-        interval = self.transport_config.drain_interval_ms / 1000.0
-        now = time.monotonic()
-        transport = getattr(writer, 'transport', None)
-        write_buffer_size = transport.get_write_buffer_size() if transport else 0
-        if (
-            pending_bytes >= self.transport_config.drain_bytes
-            or interval <= 0
-            or now - last_drain_at >= interval
-            or write_buffer_size >= self.transport_config.pending_buffer_limit
-        ):
-            task = self.drain_tasks.pop(key, None)
-            if task:
-                task.cancel()
-            await writer.drain()
-            if transport and transport.get_write_buffer_size() >= self.transport_config.pending_buffer_limit:
-                raise BufferError("writer buffer limit exceeded")
-            self.drain_state[key] = (0, now)
-        else:
-            self.drain_state[key] = (pending_bytes, last_drain_at)
-            if key not in self.drain_tasks:
-                self.drain_tasks[key] = asyncio.create_task(self._delayed_drain(writer, key, interval))
-
-    async def _delayed_drain(self, writer: asyncio.StreamWriter, key: int, interval: float):
-        try:
-            await asyncio.sleep(interval)
-            pending = self.drain_state.get(key, (0, 0.0))[0]
-            if pending <= 0 or writer.is_closing():
-                return
-            await writer.drain()
-            self.drain_state[key] = (0, time.monotonic())
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.connected = False
-        finally:
-            self.drain_tasks.pop(key, None)
+        # StreamWriter writes immediately; drain is cheap below its high-water mark.
+        # Await in the owning coroutine so a channel error cannot asynchronously
+        # poison the entire tunnel or race a replacement drain task.
+        await writer.drain()
 
     async def start_receiver(self):
         """Start background task to receive frames from server."""
@@ -424,16 +383,24 @@ class TunnelClient:
                 try:
                     channel.writer.write(payload)
                     await self._drain_writer(channel.writer, len(payload), is_data=True)
-                except:
+                except Exception as exc:
+                    logger.warning("Channel write failed session=%s ch=%s error=%s", self.session_id, channel_id, type(exc).__name__)
                     await self._close_channel(channel)
             elif channel_id in self.opening_channels or channel_id in self.connect_events:
+                if channel_id in self.failed_opening_channels:
+                    return
                 pending = self.pending_channel_data.setdefault(channel_id, [])
                 pending_size = sum(len(item) for item in pending)
                 if pending_size + len(payload) <= self.pending_channel_data_limit:
                     pending.append(payload)
                     logger.debug(f"Buffered early DATA for ch={channel_id}")
                 else:
-                    logger.warning(f"Dropping early DATA for ch={channel_id}: buffer limit exceeded")
+                    # Never silently drop a prefix and continue a corrupted stream.
+                    logger.warning("Early DATA overflow session=%s ch=%s; aborting channel", self.session_id, channel_id)
+                    self.failed_opening_channels.add(channel_id)
+                    self.pending_channel_data.pop(channel_id, None)
+                    if channel_id in self.connect_results:
+                        self.connect_results[channel_id] = False
             else:
                 logger.debug(f"Dropping DATA for unknown ch={channel_id}")
 
@@ -457,18 +424,23 @@ class TunnelClient:
         if not self.connected or not self.writer:
             return False
         async with self.write_lock:
+            writer = self.writer
+            if not self.connected or writer is None or writer.is_closing():
+                return False
             try:
                 frame = encode_frame(frame_type, channel_id, payload)
-                self.writer.write(frame)
+                writer.write(frame)
                 if self.session_stats:
                     self.session_stats.bytes_out += len(frame)
                     self.session_stats.last_write = time.time()
-                await self._drain_writer(self.writer, len(frame), is_data=(frame_type == FRAME_DATA))
+                await self._drain_writer(writer, len(frame), is_data=(frame_type == FRAME_DATA))
                 return True
             except FrameProtocolError as e:
                 logger.error(f"Refusing to send malformed tunnel frame: {e}")
-            except Exception:
+            except Exception as exc:
+                logger.warning("Tunnel write failed session=%s ch=%s error=%s", self.session_id, channel_id, type(exc).__name__)
                 self.connected = False
+                writer.close()
                 if self.session_pool:
                     await self.session_pool.mark_unhealthy(self.session_id)
         return False
@@ -492,23 +464,27 @@ class TunnelClient:
         raise RuntimeError("No free tunnel channel ids")
 
     async def register_channel(self, channel: Channel):
-        """Register a SOCKS channel and flush data that arrived early."""
-        self.channels[channel.channel_id] = channel
-        self.opening_channels.discard(channel.channel_id)
-
-        pending_data = self.pending_channel_data.pop(channel.channel_id, [])
-        for payload in pending_data:
-            if not channel.connected:
-                break
-            try:
+        """Publish a channel only after its early DATA is queued in wire order."""
+        cid = channel.channel_id
+        self.channels[cid] = channel
+        self.opening_channels.discard(cid)
+        if cid in self.failed_opening_channels or not self.connected:
+            await self._close_channel(channel)
+            return
+        pending_data = self.pending_channel_data.pop(cid, [])
+        try:
+            # No await between publishing and queuing the complete early prefix.
+            # Otherwise the receiver may interleave later DATA/CLOSE with it.
+            for payload in pending_data:
                 channel.writer.write(payload)
-                await self._drain_writer(channel.writer, len(payload), is_data=True)
-            except Exception:
-                await self._close_channel(channel)
-                break
-
-        if channel.channel_id in self.pending_close_channels:
-            self.pending_close_channels.discard(channel.channel_id)
+            if pending_data:
+                await channel.writer.drain()
+        except Exception as exc:
+            logger.warning("Early DATA flush failed session=%s ch=%s error=%s", self.session_id, cid, type(exc).__name__)
+            await self._close_channel(channel)
+            return
+        if cid in self.pending_close_channels:
+            self.pending_close_channels.discard(cid)
             await self._close_channel(channel)
 
     async def open_channel(self, host: str, port: int, channel_id: int = None) -> Tuple[int, bool]:
@@ -550,8 +526,9 @@ class TunnelClient:
         # Wait for response
         try:
             await asyncio.wait_for(event.wait(), timeout=30.0)
-            success = self.connect_results.get(channel_id, False)
+            success = self.connected and self.connect_results.get(channel_id, False) and channel_id not in self.failed_opening_channels
         except asyncio.TimeoutError:
+            logger.warning("CONNECT response timeout session=%s ch=%s", self.session_id, channel_id)
             success = False
 
         self.connect_events.pop(channel_id, None)
@@ -560,6 +537,13 @@ class TunnelClient:
             self.opening_channels.discard(channel_id)
             self.pending_channel_data.pop(channel_id, None)
             self.pending_close_channels.discard(channel_id)
+            self.failed_opening_channels.discard(channel_id)
+            # Release a destination that may have opened just after a timeout.
+            if self.connected:
+                try:
+                    await asyncio.wait_for(self.close_channel_remote(channel_id), timeout=2.0)
+                except (asyncio.TimeoutError, OSError):
+                    logger.warning("CONNECT cleanup timeout session=%s ch=%s", self.session_id, channel_id)
 
         return channel_id, success
 
@@ -577,25 +561,38 @@ class TunnelClient:
             return
         channel.connected = False
 
-        try:
-            channel.writer.close()
-            await asyncio.wait_for(channel.writer.wait_closed(), timeout=5.0)
-        except:
-            pass
-
-        self.channels.pop(channel.channel_id, None)
-        if channel.writer:
-            task = self.drain_tasks.pop(id(channel.writer), None)
-            if task:
-                task.cancel()
-            self.drain_state.pop(id(channel.writer), None)
+        if self.channels.get(channel.channel_id) is channel:
+            self.channels.pop(channel.channel_id, None)
         self.opening_channels.discard(channel.channel_id)
         self.pending_channel_data.pop(channel.channel_id, None)
         self.pending_close_channels.discard(channel.channel_id)
+        self.failed_opening_channels.discard(channel.channel_id)
+        try:
+            channel.writer.close()
+            await asyncio.wait_for(channel.writer.wait_closed(), timeout=5.0)
+        except Exception as exc:
+            logger.debug("Channel close session=%s ch=%s error=%s", self.session_id, channel.channel_id, type(exc).__name__)
+
+    async def cleanup_channel(self, channel_id: int):
+        was_opening = channel_id in self.opening_channels or channel_id in self.connect_events
+        self.opening_channels.discard(channel_id)
+        self.pending_channel_data.pop(channel_id, None)
+        self.pending_close_channels.discard(channel_id)
+        self.failed_opening_channels.discard(channel_id)
+        self.connect_events.pop(channel_id, None)
+        self.connect_results.pop(channel_id, None)
+        if was_opening and self.connected:
+            try:
+                await asyncio.wait_for(self.close_channel_remote(channel_id), timeout=2.0)
+            except (asyncio.TimeoutError, OSError):
+                logger.warning("Opening cleanup timeout session=%s ch=%s", self.session_id, channel_id)
 
     async def disconnect(self):
         """Disconnect and cleanup."""
         self.connected = False
+        for cid, event in self.connect_events.items():
+            self.connect_results[cid] = False
+            event.set()
         for channel in list(self.channels.values()):
             await self._close_channel(channel)
         if self.writer:
@@ -612,10 +609,7 @@ class TunnelClient:
         self.opening_channels.clear()
         self.pending_channel_data.clear()
         self.pending_close_channels.clear()
-        for task in self.drain_tasks.values():
-            task.cancel()
-        self.drain_tasks.clear()
-        self.drain_state.clear()
+        self.failed_opening_channels.clear()
 
 
 # ============================================================================
@@ -635,6 +629,7 @@ class ReverseSessionStats:
     bytes_in: int = 0
     bytes_out: int = 0
     connected_since: float = 0.0
+    last_assigned: int = 0
 
 
 class ReverseSessionPool:
@@ -648,6 +643,7 @@ class ReverseSessionPool:
         self.pending_channel_data: Dict[int, List[bytes]] = {}
         self.pending_close_channels: Set[int] = set()
         self.next_session_id = 1
+        self.assignment_sequence = 0
         self.next_channel_id = 1
         self.lock = asyncio.Lock()
         self.logging_config = logging_config or LoggingConfig()
@@ -717,7 +713,7 @@ class ReverseSessionPool:
             ]
             if not candidates:
                 return 0, None
-            _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
+            _, session_id, tunnel = min(candidates, key=lambda item: (item[0], self.stats[item[1]].last_assigned, item[1]))
             return session_id, tunnel
 
     async def _allocate_channel_id_locked(self) -> int:
@@ -782,7 +778,7 @@ class ReverseSessionPool:
                 if not candidates:
                     logger.warning("No healthy reverse tunnel session available for CONNECT destination=[redacted]")
                     return 0, False
-                _, session_id, tunnel = min(candidates, key=lambda item: (item[0], item[1]))
+                _, session_id, tunnel = min(candidates, key=lambda item: (item[0], self.stats[item[1]].last_assigned, item[1]))
                 try:
                     channel_id = await self._allocate_channel_id_locked()
                 except RuntimeError as e:
@@ -793,6 +789,8 @@ class ReverseSessionPool:
                 stat = self.stats[session_id]
                 stat.active_channels += 1
                 stat.total_channels += 1
+                self.assignment_sequence += 1
+                stat.last_assigned = self.assignment_sequence
                 active_count = stat.active_channels
 
             logger.info(f"Assigned channel {channel_id} to reverse session {session_id} active_channels={active_count}")
@@ -824,6 +822,7 @@ class ReverseSessionPool:
         if tunnel and tunnel.connected:
             await tunnel.register_channel(channel)
         else:
+            channel.connected = False
             logger.debug(f"Cannot register ch={channel.channel_id}: reverse session unavailable")
             await self._close_writer(channel.writer)
             async with self.lock:
@@ -834,6 +833,9 @@ class ReverseSessionPool:
         if tunnel:
             if not await tunnel.send_data(channel_id, data):
                 await self.mark_unhealthy(getattr(tunnel, 'session_id', 0))
+                return False
+            return True
+        return False
 
     async def close_channel_remote(self, channel_id: int):
         tunnel = await self._tunnel_for_channel(channel_id)
@@ -841,6 +843,9 @@ class ReverseSessionPool:
             await tunnel.close_channel_remote(channel_id)
 
     async def cleanup_channel(self, channel_id: int):
+        tunnel = await self._tunnel_for_channel(channel_id)
+        if tunnel:
+            await tunnel.cleanup_channel(channel_id)
         async with self.lock:
             self._forget_channel_locked(channel_id)
 
@@ -1041,7 +1046,7 @@ class ReverseAccessListener:
             tunnel._apply_socket_options()
             session_id = await self.session_pool.add_session(tunnel)
 
-            logger.info(f"Reverse tunnel session {session_id} authenticated: {peer_str}")
+            logger.info(f"Reverse tunnel session {session_id} authenticated: {peer_str} tcp={tcp_diagnostics(writer)}")
             receiver_task = asyncio.create_task(tunnel._receiver_loop())
             keepalive_task = asyncio.create_task(tunnel.keepalive_loop())
             await receiver_task
@@ -1052,6 +1057,12 @@ class ReverseAccessListener:
         finally:
             if tunnel:
                 await self.session_pool.remove_session(getattr(tunnel, 'session_id', 0))
+            else:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except Exception:
+                    pass
             for task in (receiver_task, keepalive_task):
                 if task:
                     task.cancel()
@@ -1271,7 +1282,8 @@ class SOCKS5Server:
             while channel.connected and self.tunnel.connected:
                 data = await channel.reader.read(self.transport_config.read_chunk_size)
                 if data:
-                    await self.tunnel.send_data(channel.channel_id, data)
+                    if not await self.tunnel.send_data(channel.channel_id, data):
+                        break
                 else:
                     break
         except:
@@ -1419,6 +1431,7 @@ def build_client_settings(config_data: dict, args) -> Tuple[
         socks_host=client_conf.get('socks_host', '127.0.0.1'),
         username=args.username or client_conf.get('username', ''),
         secret=args.secret or client_conf.get('secret', ''),
+        allow_insecure_no_ca=_as_bool(client_conf.get('allow_insecure_no_ca'), False, 'client.allow_insecure_no_ca'),
     )
 
     ca_cert = args.ca_cert or client_conf.get('ca_cert')
@@ -1464,7 +1477,10 @@ def check_client_config(config_path: str, args) -> int:
             elif not os.path.isfile(ca_cert):
                 errors.append(f"client.ca_cert is not a file: {ca_cert}")
         else:
-            warnings.append("client.ca_cert is not configured; TLS verification will be disabled")
+            if config.allow_insecure_no_ca:
+                warnings.append("Explicit insecure opt-in; TLS verification will be disabled")
+            else:
+                warnings.append("client.ca_cert not configured; system trust store will be used")
     else:
         if not reverse_config.auth_username:
             errors.append("client.reverse.auth_username is required")

@@ -1,6 +1,6 @@
 [Unit]
 Description=SMTP Tunnel Server
-Documentation=https://github.com/x011/smtp-tunnel-proxy
+Documentation=https://github.com/AlirezaKF/smtp-tunnel-proxy
 After=network-online.target
 Wants=network-online.target
 

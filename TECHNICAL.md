@@ -918,8 +918,7 @@ performance:
 
 transport:
   read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
+  # drain_bytes/drain_interval_ms: legacy accepted; no longer used
   socket_send_buffer: 0
   socket_recv_buffer: 0
   tcp_nodelay: true
@@ -932,8 +931,7 @@ with HTTP `429` or tiny response sizes. Use raw `iperf3` port tests and mobile
 app tests alongside tunnel-level curl checks.
 ```
 
-`performance.profile` only selects defaults for local read sizes, drain cadence,
-and optional socket buffers. Explicit `transport.*` keys override the profile.
+`performance.profile` selects defaults for read sizes and early-DATA limits. TCP socket buffers default to OS autotuning. Explicit `transport.*` keys override profile defaults; legacy drain keys are accepted but not used in 1.3.1.
 `read_chunk_size` is capped at 65535 because the active frame payload length is
 still a 16-bit field.
 

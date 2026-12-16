@@ -49,8 +49,9 @@ client:
   # username: "set-by-adduser"
   # secret: "set-by-adduser"
 
-  # CA certificate for server verification (RECOMMENDED for security)
-  ca_cert: "ca.crt"
+  # Optional private CA. Omit to verify using the OS trust store.
+  # ca_cert: "ca.crt"
+  allow_insecure_no_ca: false
 
 # ============================================================================
 # Tunnel Runtime Configuration - Optional
@@ -109,7 +110,7 @@ tunnel:
 performance:
   # compatibility: upstream-like conservative reads/drains.
   # balanced: production default.
-  # throughput: larger buffers and less frequent DATA drain calls.
+  # throughput: larger early-DATA allowance; OS TCP buffer autotuning.
   profile: balanced
 
 metrics:
@@ -126,16 +127,14 @@ logging:
   log_metrics: true
 
 transport:
-  # Frame payloads remain compatible with the existing 5-byte wire protocol.
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  # 0 means leave OS default socket buffer sizes.
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Defaults follow performance.profile. Override only when measured necessary.
+  # read_chunk_size: 65535
+  # socket_send_buffer: 0
+  # socket_recv_buffer: 0
+  # pending_buffer_limit: 1048576
+  # drain_bytes and drain_interval_ms are legacy accepted keys (no longer used).
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 # ============================================================================
 # SMTP Compatibility Configuration - Optional

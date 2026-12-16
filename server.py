@@ -2,7 +2,7 @@
 """
 SMTP Tunnel Server - Fast Binary Mode
 
-Version: 1.3.0
+Version: 1.3.1
 
 Protocol:
 1. SMTP handshake (EHLO, STARTTLS, AUTH) - looks like real SMTP
@@ -28,6 +28,9 @@ from dataclasses import dataclass
 
 from common import (
     ActiveFrameBuffer,
+    tcp_diagnostics,
+    MetricsConfig,
+    build_metrics_config,
     CONTROL_CHANNEL_ID,
     FRAME_CLOSE,
     FRAME_CONNECT,
@@ -146,8 +149,6 @@ class TunnelSession:
         self.channels: Dict[int, Channel] = {}
         self.channel_tasks: Dict[int, asyncio.Task] = {}
         self.write_lock = asyncio.Lock()
-        self.drain_state: Dict[int, Tuple[int, float]] = {}
-        self.drain_tasks: Dict[int, asyncio.Task] = {}
         self.keepalive_ack_event = asyncio.Event()
 
         # User info (set after authentication)
@@ -347,8 +348,6 @@ class TunnelSession:
         if frame_type == FRAME_CONNECT:
             await self._handle_connect(channel_id, payload)
         elif frame_type == FRAME_DATA:
-            if self.stats_callback:
-                self.stats_callback.record_user_bytes(self.session_id, bytes_in=len(payload))
             await self._handle_data(channel_id, payload)
         elif frame_type == FRAME_CLOSE:
             await self._handle_close(channel_id)
@@ -384,7 +383,9 @@ class TunnelSession:
 
                 # Send success before reading from the destination, otherwise
                 # fast servers can send DATA before the client processes CONNECT_OK.
-                await self._send_frame(FRAME_CONNECT_OK, channel_id)
+                if not await self._send_frame(FRAME_CONNECT_OK, channel_id):
+                    await self._close_channel(channel)
+                    return
 
                 # Start reading from destination after the open acknowledgement.
                 self.channel_tasks[channel_id] = asyncio.create_task(self._channel_reader(channel))
@@ -408,8 +409,10 @@ class TunnelSession:
             try:
                 channel.writer.write(payload)
                 await self._drain_writer(channel.writer, len(payload), is_data=True)
-            except:
+            except Exception as exc:
+                self._log(logging.WARNING, f"Channel write failed ch={channel_id} error={type(exc).__name__}")
                 await self._close_channel(channel)
+                await self._send_frame(FRAME_CLOSE, channel_id)
         else:
             self._log(logging.DEBUG, f"Dropping DATA for unknown ch={channel_id}")
 
@@ -426,15 +429,17 @@ class TunnelSession:
         try:
             while channel.connected:
                 data = await channel.reader.read(self.transport_config.read_chunk_size)
-                if not data:
+                if not data or not channel.connected:
                     break
 
-                await self._send_frame(FRAME_DATA, channel.channel_id, data)
+                if not await self._send_frame(FRAME_DATA, channel.channel_id, data):
+                    break
 
         except Exception as e:
-            logger.debug(f"Channel reader error: {e}")
+            self._log(logging.WARNING, f"Channel read failed ch={channel.channel_id} error={type(e).__name__}")
         finally:
-            self.channel_tasks.pop(channel.channel_id, None)
+            if self.channel_tasks.get(channel.channel_id) is asyncio.current_task():
+                self.channel_tasks.pop(channel.channel_id, None)
             if channel.connected:
                 await self._send_frame(FRAME_CLOSE, channel.channel_id)
                 await self._close_channel(channel)
@@ -442,80 +447,39 @@ class TunnelSession:
     async def _send_frame(self, frame_type: int, channel_id: int, payload: bytes = b''):
         """Send binary frame to client."""
         if self.writer.is_closing():
-            return
+            return False
         try:
             async with self.write_lock:
                 frame = encode_frame(frame_type, channel_id, payload)
                 self.writer.write(frame)
                 await self._drain_writer(self.writer, len(frame), is_data=(frame_type == FRAME_DATA))
+                return True
         except FrameProtocolError as e:
             self._log(logging.ERROR, f"Refusing to send malformed tunnel frame: {e}")
-        except (ConnectionResetError, BrokenPipeError, OSError):
-            pass
+        except Exception as exc:
+            self._log(logging.WARNING, f"Tunnel write failed ch={channel_id} error={type(exc).__name__}")
+            self.writer.close()
+        return False
 
     async def _drain_writer(self, writer: asyncio.StreamWriter, byte_count: int, is_data: bool):
-        if not is_data:
-            await writer.drain()
-            return
-        key = id(writer)
-        pending_bytes, last_drain_at = self.drain_state.get(key, (0, time.monotonic()))
-        pending_bytes += byte_count
-        interval = self.transport_config.drain_interval_ms / 1000.0
-        now = time.monotonic()
-        transport = getattr(writer, 'transport', None)
-        write_buffer_size = transport.get_write_buffer_size() if transport else 0
-        if (
-            pending_bytes >= self.transport_config.drain_bytes
-            or interval <= 0
-            or now - last_drain_at >= interval
-            or write_buffer_size >= self.transport_config.pending_buffer_limit
-        ):
-            task = self.drain_tasks.pop(key, None)
-            if task:
-                task.cancel()
-            await writer.drain()
-            if transport and transport.get_write_buffer_size() >= self.transport_config.pending_buffer_limit:
-                raise BufferError("writer buffer limit exceeded")
-            self.drain_state[key] = (0, now)
-        else:
-            self.drain_state[key] = (pending_bytes, last_drain_at)
-            if key not in self.drain_tasks:
-                self.drain_tasks[key] = asyncio.create_task(self._delayed_drain(writer, key, interval))
-
-    async def _delayed_drain(self, writer: asyncio.StreamWriter, key: int, interval: float):
-        try:
-            await asyncio.sleep(interval)
-            pending = self.drain_state.get(key, (0, 0.0))[0]
-            if pending <= 0 or writer.is_closing():
-                return
-            await writer.drain()
-            self.drain_state[key] = (0, time.monotonic())
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-        finally:
-            self.drain_tasks.pop(key, None)
+        # StreamWriter writes immediately; drain is cheap below its high-water mark.
+        # Await in the owning coroutine so a channel error cannot asynchronously
+        # poison the entire tunnel or race a replacement drain task.
+        await writer.drain()
 
     async def _close_channel(self, channel: Channel):
         """Close a channel."""
         if not channel.connected:
             return
         channel.connected = False
-
+        if self.channels.get(channel.channel_id) is channel:
+            self.channels.pop(channel.channel_id, None)
         if channel.writer:
             try:
                 channel.writer.close()
                 await asyncio.wait_for(channel.writer.wait_closed(), timeout=5.0)
-            except:
-                pass
-
-        self.channels.pop(channel.channel_id, None)
-        if channel.writer:
-            task = self.drain_tasks.pop(id(channel.writer), None)
-            if task:
-                task.cancel()
-            self.drain_state.pop(id(channel.writer), None)
+            except Exception as exc:
+                self._log(logging.DEBUG, f"Channel close ch={channel.channel_id} error={type(exc).__name__}")
         self._log(logging.INFO, f"channel close ch={channel.channel_id}")
         self._log(logging.DEBUG, f"Closed ch={channel.channel_id}")
 
@@ -531,10 +495,6 @@ class TunnelSession:
             except asyncio.CancelledError:
                 pass
         self.channel_tasks.clear()
-        for task in self.drain_tasks.values():
-            task.cancel()
-        self.drain_tasks.clear()
-        self.drain_state.clear()
         try:
             self.writer.close()
             await asyncio.wait_for(self.writer.wait_closed(), timeout=5.0)
@@ -623,9 +583,8 @@ class ReverseExitSession:
         self.session_id = session_id
         self.channels: Dict[int, Channel] = {}
         self.channel_tasks: Dict[int, asyncio.Task] = {}
+        self.connect_tasks: Dict[int, asyncio.Task] = {}
         self.write_lock = asyncio.Lock()
-        self.drain_state: Dict[int, Tuple[int, float]] = {}
-        self.drain_tasks: Dict[int, asyncio.Task] = {}
         self.keepalive_ack_event = asyncio.Event()
         self.connected = True
         self.stats_callback = stats_callback
@@ -659,7 +618,12 @@ class ReverseExitSession:
 
     async def _handle_frame(self, frame_type: int, channel_id: int, payload: bytes):
         if frame_type == FRAME_CONNECT:
-            await self._handle_connect(channel_id, payload)
+            if channel_id in self.channels or channel_id in self.connect_tasks:
+                raise FrameProtocolError("duplicate CONNECT channel")
+            if len(self.connect_tasks) >= 64:
+                await self._send_frame(FRAME_CONNECT_FAIL, channel_id)
+                return
+            self.connect_tasks[channel_id] = asyncio.create_task(self._connect_worker(channel_id, payload))
         elif frame_type == FRAME_DATA:
             await self._handle_data(channel_id, payload)
         elif frame_type == FRAME_CLOSE:
@@ -668,6 +632,17 @@ class ReverseExitSession:
             await self._send_frame(FRAME_KEEPALIVE_ACK, CONTROL_CHANNEL_ID)
         elif frame_type == FRAME_KEEPALIVE_ACK:
             self.keepalive_ack_event.set()
+
+    async def _connect_worker(self, channel_id: int, payload: bytes):
+        try:
+            await self._handle_connect(channel_id, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("CONNECT worker failed session=%s ch=%s error=%s", self.session_id, channel_id, type(exc).__name__)
+        finally:
+            if self.connect_tasks.get(channel_id) is asyncio.current_task():
+                self.connect_tasks.pop(channel_id, None)
 
     async def _handle_connect(self, channel_id: int, payload: bytes):
         try:
@@ -694,7 +669,12 @@ class ReverseExitSession:
                 self.channels[channel_id] = channel
                 if self.stats_callback:
                     self.stats_callback.record_channel_open(self.session_id, channel_id, host, port)
-                await self._send_frame(FRAME_CONNECT_OK, channel_id)
+                if not await self._send_frame(FRAME_CONNECT_OK, channel_id):
+                    await self._close_channel(channel)
+                    return
+                if not channel.connected or not self.connected:
+                    await self._close_channel(channel)
+                    return
                 self.channel_tasks[channel_id] = asyncio.create_task(self._channel_reader(channel))
                 logger.info(f"[reverse session {self.session_id}] CONNECT success ch={channel_id}")
             except Exception as e:
@@ -716,12 +696,18 @@ class ReverseExitSession:
             try:
                 channel.writer.write(payload)
                 await self._drain_writer(channel.writer, len(payload), is_data=True)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Channel write failed session=%s ch=%s error=%s", self.session_id, channel_id, type(exc).__name__)
                 await self._close_channel(channel)
+                await self._send_frame(FRAME_CLOSE, channel_id)
         else:
             logger.debug(f"[reverse session {self.session_id}] Dropping DATA for unknown ch={channel_id}")
 
     async def _handle_close(self, channel_id: int):
+        pending = self.connect_tasks.pop(channel_id, None)
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
         channel = self.channels.get(channel_id)
         if channel:
             await self._close_channel(channel)
@@ -730,20 +716,22 @@ class ReverseExitSession:
         try:
             while channel.connected and self.connected:
                 data = await channel.reader.read(self.transport_config.read_chunk_size)
-                if not data:
+                if not data or not channel.connected:
                     break
-                await self._send_frame(FRAME_DATA, channel.channel_id, data)
+                if not await self._send_frame(FRAME_DATA, channel.channel_id, data):
+                    break
         except Exception as e:
-            logger.debug(f"[reverse session {self.session_id}] Channel reader error: {e}")
+            logger.warning("Channel read failed session=%s ch=%s error=%s", self.session_id, channel.channel_id, type(e).__name__)
         finally:
-            self.channel_tasks.pop(channel.channel_id, None)
+            if self.channel_tasks.get(channel.channel_id) is asyncio.current_task():
+                self.channel_tasks.pop(channel.channel_id, None)
             if channel.connected:
                 await self._send_frame(FRAME_CLOSE, channel.channel_id)
                 await self._close_channel(channel)
 
     async def _send_frame(self, frame_type: int, channel_id: int, payload: bytes = b''):
         if self.writer.is_closing():
-            return
+            return False
         try:
             async with self.write_lock:
                 frame = encode_frame(frame_type, channel_id, payload)
@@ -757,76 +745,44 @@ class ReverseExitSession:
                             bytes_out=len(payload),
                         )
                 await self._drain_writer(self.writer, len(frame), is_data=(frame_type == FRAME_DATA))
+                return True
         except FrameProtocolError as e:
             logger.error(f"[reverse session {self.session_id}] Refusing malformed frame: {e}")
-        except (ConnectionResetError, BrokenPipeError, OSError):
+        except Exception as exc:
+            logger.warning("Tunnel write failed session=%s ch=%s error=%s", self.session_id, channel_id, type(exc).__name__)
             self.connected = False
+            self.writer.close()
+        return False
 
     async def _drain_writer(self, writer: asyncio.StreamWriter, byte_count: int, is_data: bool):
-        if not is_data:
-            await writer.drain()
-            return
-        key = id(writer)
-        pending_bytes, last_drain_at = self.drain_state.get(key, (0, time.monotonic()))
-        pending_bytes += byte_count
-        interval = self.transport_config.drain_interval_ms / 1000.0
-        now = time.monotonic()
-        transport = getattr(writer, 'transport', None)
-        write_buffer_size = transport.get_write_buffer_size() if transport else 0
-        if (
-            pending_bytes >= self.transport_config.drain_bytes
-            or interval <= 0
-            or now - last_drain_at >= interval
-            or write_buffer_size >= self.transport_config.pending_buffer_limit
-        ):
-            task = self.drain_tasks.pop(key, None)
-            if task:
-                task.cancel()
-            await writer.drain()
-            if transport and transport.get_write_buffer_size() >= self.transport_config.pending_buffer_limit:
-                raise BufferError("writer buffer limit exceeded")
-            self.drain_state[key] = (0, now)
-        else:
-            self.drain_state[key] = (pending_bytes, last_drain_at)
-            if key not in self.drain_tasks:
-                self.drain_tasks[key] = asyncio.create_task(self._delayed_drain(writer, key, interval))
-
-    async def _delayed_drain(self, writer: asyncio.StreamWriter, key: int, interval: float):
-        try:
-            await asyncio.sleep(interval)
-            pending = self.drain_state.get(key, (0, 0.0))[0]
-            if pending <= 0 or writer.is_closing():
-                return
-            await writer.drain()
-            self.drain_state[key] = (0, time.monotonic())
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.connected = False
-        finally:
-            self.drain_tasks.pop(key, None)
+        # StreamWriter writes immediately; drain is cheap below its high-water mark.
+        # Await in the owning coroutine so a channel error cannot asynchronously
+        # poison the entire tunnel or race a replacement drain task.
+        await writer.drain()
 
     async def _close_channel(self, channel: Channel):
         if not channel.connected:
             return
         channel.connected = False
+        if self.channels.get(channel.channel_id) is channel:
+            self.channels.pop(channel.channel_id, None)
+            if self.stats_callback:
+                self.stats_callback.record_channel_close(self.session_id, channel.channel_id)
         if channel.writer:
             try:
                 channel.writer.close()
                 await asyncio.wait_for(channel.writer.wait_closed(), timeout=5.0)
-            except Exception:
-                pass
-        self.channels.pop(channel.channel_id, None)
-        if self.stats_callback:
-            self.stats_callback.record_channel_close(self.session_id, channel.channel_id)
-        if channel.writer:
-            task = self.drain_tasks.pop(id(channel.writer), None)
-            if task:
-                task.cancel()
-            self.drain_state.pop(id(channel.writer), None)
+            except Exception as exc:
+                logger.debug("Channel close session=%s ch=%s error=%s", self.session_id, channel.channel_id, type(exc).__name__)
         logger.info(f"[reverse session {self.session_id}] channel close ch={channel.channel_id}")
 
     async def _cleanup(self):
+        pending = list(self.connect_tasks.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self.connect_tasks.clear()
         for channel in list(self.channels.values()):
             await self._close_channel(channel)
         for task in list(self.channel_tasks.values()):
@@ -837,10 +793,6 @@ class ReverseExitSession:
             except asyncio.CancelledError:
                 pass
         self.channel_tasks.clear()
-        for task in self.drain_tasks.values():
-            task.cancel()
-        self.drain_tasks.clear()
-        self.drain_state.clear()
         try:
             self.writer.close()
             await asyncio.wait_for(self.writer.wait_closed(), timeout=5.0)
@@ -857,11 +809,15 @@ class ReverseDialer:
         tunnel_config: TunnelConfig = None,
         logging_config: LoggingConfig = None,
         transport_config: TransportConfig = None,
+        metrics_config: MetricsConfig = None,
     ):
         self.reverse_config = reverse_config
         self.tunnel_config = tunnel_config or TunnelConfig()
         self.logging_config = logging_config or LoggingConfig()
         self.transport_config = transport_config or TransportConfig()
+        self.metrics_config = metrics_config or MetricsConfig()
+        self.session_writers = {}
+        self.session_disconnects = 0
         self.session_tasks: Dict[int, asyncio.Task] = {}
         self.connecting_sessions: Set[int] = set()
         self.session_active_channels: Dict[int, int] = {}
@@ -1045,7 +1001,9 @@ class ReverseDialer:
         self.session_real_user_bytes_out.setdefault(session_id, 0)
 
     def record_session_disconnected(self, session_id: int):
-        self.session_connected_since.pop(session_id, None)
+        if self.session_connected_since.pop(session_id, None) is not None:
+            self.session_disconnects += 1
+        self.session_writers.pop(session_id, None)
         self.session_active_channels[session_id] = 0
         for key in [key for key in self.channel_stats if key[0] == session_id]:
             self.channel_stats.pop(key, None)
@@ -1282,11 +1240,11 @@ class ReverseDialer:
     def status_line(self) -> str:
         failures = sum(self.session_failures.values())
         return (
-            f"Reverse status: role=exit mode=adaptive min={self.tunnel_config.min_connections} "
+            f"Reverse status: role=exit mode={'adaptive' if self.tunnel_config.adaptive_connections else 'fixed'} min={self.tunnel_config.min_connections} "
             f"max={self.tunnel_config.max_connections} target={self.target_connections} "
             f"active={self.active_session_count()} connecting={self.connecting_session_count()} "
             f"active_channels={self.total_active_channels()} "
-            f"failures={failures} user_bytes_in={sum(self.session_real_user_bytes_in.values())} "
+            f"failures={failures} disconnects={self.session_disconnects} user_bytes_in={sum(self.session_real_user_bytes_in.values())} "
             f"user_bytes_out={sum(self.session_real_user_bytes_out.values())} "
             f"noise_bytes={self.recent_noise_bytes()} "
             f"raw_user_bytes_in={sum(self.session_user_bytes_in.values())} "
@@ -1432,6 +1390,8 @@ class ReverseDialer:
                 stats_callback=self,
             )
             self.record_session_connected(session_id)
+            self.session_writers[session_id] = writer
+            logger.info("Reverse exit session=%s tcp=%s", session_id, tcp_diagnostics(writer))
             await session.run()
         finally:
             self.record_session_disconnected(session_id)
@@ -1469,7 +1429,33 @@ class ReverseDialer:
             await asyncio.sleep(sleep_for)
             delay = min(delay * 2, max_delay)
 
+    async def _metrics_loop(self):
+        if not (self.metrics_config.enabled and self.logging_config.log_metrics):
+            return
+        previous = self.total_user_bytes()
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(self.metrics_config.log_interval)
+            now = time.monotonic()
+            current = self.total_user_bytes()
+            logger.info("%s user_total_mbps=%.3f", self.status_line(),
+                        (current - previous) * 8 / max(now - last, 0.001) / 1e6)
+            previous, last = current, now
+            if self.metrics_config.verbose:
+                for sid, writer in list(self.session_writers.items()):
+                    logger.info("Reverse TCP session=%s active_channels=%s user_bytes_out=%s tcp=%s",
+                                sid, self.session_active_channels.get(sid, 0),
+                                self.session_user_bytes_out.get(sid, 0), tcp_diagnostics(writer))
+
     async def run_forever(self):
+        metrics_task = asyncio.create_task(self._metrics_loop())
+        try:
+            await self._run_pool()
+        finally:
+            metrics_task.cancel()
+            await asyncio.gather(metrics_task, return_exceptions=True)
+
+    async def _run_pool(self):
         if self.tunnel_config.adaptive_connections:
             await self.run_adaptive_forever()
             return
@@ -1507,7 +1493,6 @@ class ReverseDialer:
                 await asyncio.sleep(5.0)
                 self.update_adaptive_target()
                 await self.reconcile_adaptive_sessions()
-                logger.info(self.status_line())
         finally:
             for session_id in list(self.session_tasks):
                 await self.stop_session(session_id)
@@ -1657,7 +1642,7 @@ def main():
     if mode == MODE_REVERSE_DIAL:
         try:
             reverse_config = build_reverse_dial_config(config_data)
-            dialer = ReverseDialer(reverse_config, tunnel_config, logging_config, transport_config)
+            dialer = ReverseDialer(reverse_config, tunnel_config, logging_config, transport_config, build_metrics_config(config_data))
             asyncio.run(dialer.run_forever())
         except KeyboardInterrupt:
             logger.info("Reverse dialer stopped")

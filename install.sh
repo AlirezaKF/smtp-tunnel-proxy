@@ -9,7 +9,7 @@
 #   sudo bash ./install.sh --role server
 #   sudo bash ./install.sh --role client --server-host example.com --username alice --secret-file /root/alice.secret
 #
-# Version: 1.4.0
+# Version: 1.4.1
 
 set -u
 
@@ -20,7 +20,7 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-GITHUB_RAW="${GITHUB_RAW:-https://raw.githubusercontent.com/x011/smtp-tunnel-proxy/main}"
+GITHUB_RAW="${GITHUB_RAW:-https://raw.githubusercontent.com/AlirezaKF/smtp-tunnel-proxy/main}"
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/smtp-tunnel}"
 CONFIG_DIR="${CONFIG_DIR:-/etc/smtp-tunnel}"
@@ -62,9 +62,9 @@ CONNECTIONS="1"
 CONNECTIONS_SET=0
 ADAPTIVE_CONNECTIONS=0
 ADAPTIVE_CONNECTIONS_SET=0
-MIN_CONNECTIONS="4"
+MIN_CONNECTIONS="2"
 MIN_CONNECTIONS_SET=0
-MAX_CONNECTIONS="20"
+MAX_CONNECTIONS="16"
 MAX_CONNECTIONS_SET=0
 SCALE_UP_ACTIVE_CHANNELS="2"
 SCALE_UP_ACTIVE_CHANNELS_SET=0
@@ -142,7 +142,7 @@ Client options:
   --secret-file PATH           Read tunnel secret from a root-readable file
   --secret-env NAME            Read tunnel secret from an environment variable
   --ca-cert PATH               CA cert to copy to /etc/smtp-tunnel/certs/ca.crt
-  --allow-insecure-no-ca       Allow client install without ca_cert
+  --allow-insecure-no-ca       Explicitly disable normal-mode TLS verification (unsafe)
 
 Reverse mode options:
   --reverse-host HOST          Access Node host/domain for reverse-dial
@@ -1199,10 +1199,7 @@ preflight_role_values() {
                 print_error "Non-interactive client install needs --secret-file, --secret-env, --from-package, existing config, or explicit --secret"
                 exit 1
             fi
-            if [ -z "$CA_CERT_SOURCE" ] && [ "$ALLOW_INSECURE_NO_CA" -ne 1 ]; then
-                print_error "--ca-cert is required for non-interactive client install unless --allow-insecure-no-ca is set"
-                exit 1
-            fi
+            # Without a private CA, the client uses system trust by default.
         fi
     fi
 }
@@ -1277,8 +1274,8 @@ data.setdefault('performance', {})['profile'] = profile
 tunnel = data.setdefault('tunnel', {})
 tunnel.setdefault('connect_timeout', 10)
 tunnel.setdefault('adaptive_connections', False)
-tunnel.setdefault('min_connections', 4)
-tunnel.setdefault('max_connections', 20)
+tunnel.setdefault('min_connections', 2)
+tunnel.setdefault('max_connections', 16)
 tunnel.setdefault('scale_up_active_channels', 2)
 tunnel.setdefault('scale_up_bytes_per_second', 131072)
 tunnel.setdefault('scale_down_idle_seconds', 300)
@@ -1315,8 +1312,8 @@ if scale_down_set == '1':
 if idle_recycle_set == '1':
     tunnel['idle_session_recycle'] = idle_recycle == '1'
 tunnel.setdefault('adaptive_connections', False)
-tunnel.setdefault('min_connections', 4)
-tunnel.setdefault('max_connections', 20)
+tunnel.setdefault('min_connections', 2)
+tunnel.setdefault('max_connections', 16)
 tunnel.setdefault('scale_up_active_channels', 2)
 tunnel.setdefault('scale_up_bytes_per_second', 131072)
 tunnel.setdefault('scale_down_idle_seconds', 300)
@@ -1348,14 +1345,8 @@ logging_conf.setdefault('log_session_events', True)
 logging_conf.setdefault('log_metrics', True)
 
 transport = data.setdefault('transport', {})
-transport.setdefault('read_chunk_size', 65535)
-transport.setdefault('drain_bytes', 262144)
-transport.setdefault('drain_interval_ms', 10)
-transport.setdefault('socket_send_buffer', 0)
-transport.setdefault('socket_recv_buffer', 0)
 transport.setdefault('tcp_nodelay', True)
 transport.setdefault('tcp_keepalive', True)
-transport.setdefault('pending_buffer_limit', 1048576)
 
 with open(config_path, 'w', encoding='utf-8') as f:
     yaml.safe_dump(data, f, sort_keys=False)
@@ -1481,14 +1472,8 @@ logging_conf.setdefault('log_session_events', True)
 logging_conf.setdefault('log_metrics', True)
 
 transport = data.setdefault('transport', {})
-transport.setdefault('read_chunk_size', 65535)
-transport.setdefault('drain_bytes', 262144)
-transport.setdefault('drain_interval_ms', 10)
-transport.setdefault('socket_send_buffer', 0)
-transport.setdefault('socket_recv_buffer', 0)
 transport.setdefault('tcp_nodelay', True)
 transport.setdefault('tcp_keepalive', True)
-transport.setdefault('pending_buffer_limit', 1048576)
 
 with open(config_path, 'w', encoding='utf-8') as f:
     yaml.safe_dump(data, f, sort_keys=False)
@@ -1555,8 +1540,8 @@ if keepalive_set == '1':
 if idle_recycle_set == '1':
     tunnel['idle_session_recycle'] = idle_recycle == '1'
 tunnel.setdefault('adaptive_connections', False)
-tunnel.setdefault('min_connections', 4)
-tunnel.setdefault('max_connections', 20)
+tunnel.setdefault('min_connections', 2)
+tunnel.setdefault('max_connections', 16)
 tunnel.setdefault('scale_up_active_channels', 2)
 tunnel.setdefault('scale_up_bytes_per_second', 131072)
 tunnel.setdefault('scale_down_idle_seconds', 300)
@@ -1591,14 +1576,8 @@ logging_conf.setdefault('log_session_events', True)
 logging_conf.setdefault('log_metrics', True)
 
 transport = data.setdefault('transport', {})
-transport.setdefault('read_chunk_size', 65535)
-transport.setdefault('drain_bytes', 262144)
-transport.setdefault('drain_interval_ms', 10)
-transport.setdefault('socket_send_buffer', 0)
-transport.setdefault('socket_recv_buffer', 0)
 transport.setdefault('tcp_nodelay', True)
 transport.setdefault('tcp_keepalive', True)
-transport.setdefault('pending_buffer_limit', 1048576)
 
 with open(config_path, 'w', encoding='utf-8') as f:
     yaml.safe_dump(data, f, sort_keys=False)
@@ -1816,14 +1795,9 @@ metrics:
   verbose: false
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Numeric transport settings inherit the selected performance profile.
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 logging:
   log_destinations: false
@@ -1995,14 +1969,9 @@ metrics:
   verbose: false
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Numeric transport settings inherit the selected performance profile.
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 logging:
   log_destinations: false
@@ -2096,14 +2065,9 @@ metrics:
   verbose: false
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Numeric transport settings inherit the selected performance profile.
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 logging:
   log_destinations: false
@@ -2195,14 +2159,9 @@ metrics:
   verbose: false
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Numeric transport settings inherit the selected performance profile.
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 logging:
   log_destinations: false
@@ -2366,12 +2325,10 @@ write_client_config() {
 
     if [ "$ca_will_be_installed" -eq 1 ] || [ -f "$ca_path" ]; then
         CA_CERT_SOURCE="$ca_path"
-    elif [ "$ALLOW_INSECURE_NO_CA" -ne 1 ]; then
-        print_warn "No CA certificate provided. TLS verification is strongly recommended."
-        if ! confirm "Continue with TLS certificate verification disabled?"; then
-            print_error "Client install cancelled because ca_cert is missing"
-            exit 1
-        fi
+    elif [ "$ALLOW_INSECURE_NO_CA" -eq 1 ]; then
+        print_warn "Explicit insecure TLS opt-in; use only for controlled testing."
+    else
+        print_info "No private CA provided; TLS uses the system trust store."
     fi
 
     print_step "Writing client config"
@@ -2400,6 +2357,7 @@ EOF
     else
         cat >> "$config_path" << EOF
   # ca_cert: "$ca_path"
+  allow_insecure_no_ca: $([ "$ALLOW_INSECURE_NO_CA" -eq 1 ] && echo true || echo false)
 EOF
     fi
 
@@ -2422,14 +2380,9 @@ metrics:
   verbose: false
 
 transport:
-  read_chunk_size: 65535
-  drain_bytes: 262144
-  drain_interval_ms: 10
-  socket_send_buffer: 0
-  socket_recv_buffer: 0
+  # Numeric transport settings inherit the selected performance profile.
   tcp_nodelay: true
   tcp_keepalive: true
-  pending_buffer_limit: 1048576
 
 logging:
   log_destinations: false
@@ -2576,7 +2529,7 @@ write_systemd_service() {
     cat > "$service_path" << EOF
 [Unit]
 Description=$description
-Documentation=https://github.com/x011/smtp-tunnel-proxy
+Documentation=https://github.com/AlirezaKF/smtp-tunnel-proxy
 After=network-online.target
 Wants=network-online.target
 

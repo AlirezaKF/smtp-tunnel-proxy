@@ -2,7 +2,7 @@
 SMTP Tunnel - Common Protocol and Utilities
 Shared components for both client and server.
 
-Version: 1.3.0
+Version: 1.3.1
 """
 
 import struct
@@ -14,6 +14,8 @@ import os
 import base64
 import time
 import ssl
+import socket
+import sys
 import logging
 import ipaddress
 from enum import IntEnum
@@ -27,6 +29,29 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.backends import default_backend
 
 logger = logging.getLogger('smtp-tunnel-common')
+
+
+def tcp_diagnostics(writer) -> dict:
+    """Best-effort Linux TCP_INFO, local sender only; never affects routing."""
+    if not sys.platform.startswith('linux') or not hasattr(socket, 'TCP_INFO'):
+        return {}
+    try:
+        sock = writer.get_extra_info('socket')
+        if not sock or sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return {}
+        raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        if len(raw) < 104:
+            return {}
+        # Linux UAPI tcp_info: 8 bytes of flags, then native uint32 fields.
+        values = struct.unpack_from('=24I', raw, 8)
+        local = writer.get_extra_info('sockname')
+        peer = writer.get_extra_info('peername')
+        return dict(local_port=local[1], peer_port=peer[1],
+                    rtt_us=values[15], snd_cwnd=values[18],
+                    unacked=values[4], total_retrans=values[23],
+                    write_buffer=writer.transport.get_write_buffer_size())
+    except (OSError, AttributeError, TypeError, ValueError, IndexError, struct.error):
+        return {}
 
 
 # ============================================================================
@@ -942,6 +967,7 @@ class ClientConfig:
     socks_host: str = '127.0.0.1'
     username: str = ''  # Username for multi-user auth
     secret: str = ''
+    allow_insecure_no_ca: bool = False
 
 
 @dataclass
@@ -955,8 +981,8 @@ class TunnelConfig:
     connections: int = 1
     connect_timeout: float = 10.0
     adaptive_connections: bool = False
-    min_connections: int = 4
-    max_connections: int = 20
+    min_connections: int = 2
+    max_connections: int = 16
     scale_up_active_channels: int = 2
     scale_up_bytes_per_second: int = 131072
     scale_down_idle_seconds: float = 300.0
@@ -998,8 +1024,8 @@ class LoggingConfig:
 class TransportConfig:
     """Transport buffering and socket tuning."""
     read_chunk_size: int = 65535
-    drain_bytes: int = 262144
-    drain_interval_ms: int = 10
+    drain_bytes: int = 262144  # legacy accepted; writes now drain in owning coroutine
+    drain_interval_ms: int = 10  # legacy accepted; no background drain tasks
     socket_send_buffer: int = 0
     socket_recv_buffer: int = 0
     tcp_nodelay: bool = True
@@ -1277,11 +1303,11 @@ def build_tunnel_config(config_data: dict) -> TunnelConfig:
             'tunnel.adaptive_connections'
         ),
         min_connections=_as_int(
-            tunnel_conf.get('min_connections'), 4,
+            tunnel_conf.get('min_connections'), 2,
             'tunnel.min_connections', minimum=1
         ),
         max_connections=_as_int(
-            tunnel_conf.get('max_connections'), 20,
+            tunnel_conf.get('max_connections'), 16,
             'tunnel.max_connections', minimum=1
         ),
         scale_up_active_channels=_as_int(
@@ -1431,8 +1457,8 @@ def build_transport_config(config_data: dict) -> TransportConfig:
             'read_chunk_size': 65535,
             'drain_bytes': 1048576,
             'drain_interval_ms': 25,
-            'socket_send_buffer': 1048576,
-            'socket_recv_buffer': 1048576,
+            'socket_send_buffer': 0,
+            'socket_recv_buffer': 0,
             'pending_buffer_limit': 4194304,
         }
     else:
