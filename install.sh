@@ -9,7 +9,7 @@
 #   sudo bash ./install.sh --role server
 #   sudo bash ./install.sh --role client --server-host example.com --username alice --secret-file /root/alice.secret
 #
-# Version: 1.4.1
+# Version: 1.4.2
 
 set -u
 
@@ -121,7 +121,7 @@ Usage:
 Server options:
   --role server
   --mode normal|reverse-dial  Server mode (default: normal)
-  --listen-host HOST           Server listen host (default: 0.0.0.0)
+  --listen-host HOST           Listener address, IPv4 or IPv6 (default: 0.0.0.0)
   --hostname NAME              SMTP hostname and certificate hostname
   --listen-port PORT           Server listen port (default: 587)
   --service-name NAME          systemd service name (default: smtp-tunnel)
@@ -163,15 +163,15 @@ Reverse mode options:
   --adaptive-connections      Start min reverse sessions and scale up to max under load
   --no-adaptive-connections   Fixed reverse sessions using tunnel.connections
   --fixed-connections         Alias for --no-adaptive-connections
-  --min-connections N         Adaptive minimum sessions (default: 4)
-  --max-connections N         Adaptive maximum sessions (default: 20)
+  --min-connections N         Adaptive minimum sessions (default: 2; preset: 4)
+  --max-connections N         Adaptive maximum sessions (default: 16; preset: 8)
   --scale-up-active-channels N Adaptive scale-up active channel threshold (default: 2)
-  --scale-up-bytes-per-second N Adaptive scale-up user throughput threshold (default: 131072)
+  --scale-up-bytes-per-second N Legacy compatibility field (no longer triggers scale-up)
   --scale-down-idle-seconds N Adaptive idle time before scaling down (default: 300)
   --idle-session-recycle      Recycle only idle sessions, disabled by default
   --no-idle-session-recycle   Disable idle session recycle
   --performance-profile MODE  compatibility|balanced|throughput (default: balanced)
-  --production-reverse-tuning Apply quieter tested reverse defaults: throughput profile and adaptive 2-16 sessions
+  --production-reverse-tuning Opt-in reverse profile: throughput and adaptive 4-8 sessions
 
 Upgrade / automation:
   --non-interactive            Do not prompt; fail if required values are missing
@@ -186,7 +186,7 @@ Examples:
   sudo bash ./install.sh --role server
   sudo bash ./install.sh --role server --hostname mail.example.com --listen-port 587 --service-name smtp-tunnel --non-interactive
   sudo bash ./install.sh --role client --server-host mail.example.com --server-port 587 --username alice --secret-file /root/alice.secret --ca-cert ./ca.crt --non-interactive
-  sudo bash ./install.sh --role server --mode reverse-dial --reverse-host access.example.com --reverse-port 587 --connections 16 --adaptive-connections --min-connections 2 --max-connections 16 --scale-up-active-channels 2 --scale-up-bytes-per-second 131072 --performance-profile throughput --non-interactive
+  sudo bash ./install.sh --role server --mode reverse-dial --reverse-host access.example.com --reverse-port 587 --connections 8 --adaptive-connections --min-connections 4 --max-connections 8 --scale-up-active-channels 2 --performance-profile throughput --non-interactive
 EOF
 }
 
@@ -473,11 +473,13 @@ apply_production_reverse_tuning() {
         return
     fi
 
-    PERFORMANCE_PROFILE="throughput"
-    PERFORMANCE_PROFILE_SET=1
+    if [ "$PERFORMANCE_PROFILE_SET" -eq 0 ]; then
+        PERFORMANCE_PROFILE="throughput"
+        PERFORMANCE_PROFILE_SET=1
+    fi
 
     if [ "$MODE" = "reverse-dial" ] && [ "$CONNECTIONS_SET" -eq 0 ]; then
-        CONNECTIONS="16"
+        CONNECTIONS="8"
         CONNECTIONS_SET=1
     fi
     if [ "$MODE" = "reverse-dial" ] && [ "$ADAPTIVE_CONNECTIONS_SET" -eq 0 ]; then
@@ -485,11 +487,17 @@ apply_production_reverse_tuning() {
         ADAPTIVE_CONNECTIONS_SET=1
     fi
     if { [ "$MODE" = "reverse-listen" ] || [ "$MODE" = "reverse-dial" ]; } && [ "$MIN_CONNECTIONS_SET" -eq 0 ]; then
-        MIN_CONNECTIONS="2"
+        MIN_CONNECTIONS="4"
+        if [ "$MAX_CONNECTIONS_SET" -eq 1 ] && [[ "$MAX_CONNECTIONS" =~ ^[0-9]+$ ]] && [ "$MAX_CONNECTIONS" -lt 4 ]; then
+            MIN_CONNECTIONS="$MAX_CONNECTIONS"
+        fi
         MIN_CONNECTIONS_SET=1
     fi
     if { [ "$MODE" = "reverse-listen" ] || [ "$MODE" = "reverse-dial" ]; } && [ "$MAX_CONNECTIONS_SET" -eq 0 ]; then
-        MAX_CONNECTIONS="16"
+        MAX_CONNECTIONS="8"
+        if [[ "$MIN_CONNECTIONS" =~ ^[0-9]+$ ]] && [ "$MIN_CONNECTIONS" -gt 8 ]; then
+            MAX_CONNECTIONS="$MIN_CONNECTIONS"
+        fi
         MAX_CONNECTIONS_SET=1
     fi
     if [ "$MODE" = "reverse-dial" ] && [ "$SCALE_UP_ACTIVE_CHANNELS_SET" -eq 0 ]; then
@@ -504,9 +512,11 @@ apply_production_reverse_tuning() {
         SCALE_DOWN_IDLE_SECONDS="180"
         SCALE_DOWN_IDLE_SECONDS_SET=1
     fi
-    KEEPALIVE_INTERVAL="90"
-    KEEPALIVE_TIMEOUT="240"
-    KEEPALIVE_SET=1
+    if [ "$KEEPALIVE_SET" -eq 0 ]; then
+        KEEPALIVE_INTERVAL="90"
+        KEEPALIVE_TIMEOUT="240"
+        KEEPALIVE_SET=1
+    fi
     if { [ "$MODE" = "reverse-listen" ] || [ "$MODE" = "reverse-dial" ]; } && [ "$REVERSE_PORT_SET" -eq 0 ]; then
         LISTEN_PORT="587"
         SERVER_PORT="587"
@@ -1112,13 +1122,17 @@ import socket
 import sys
 host = sys.argv[1]
 port = int(sys.argv[2])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
-    s.bind((host, port))
+    addresses = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not addresses:
+        sys.exit(1)
+    for family, kind, proto, _, sockaddr in addresses:
+        with socket.socket(family, kind, proto) as s:
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind(sockaddr)
 except OSError:
     sys.exit(1)
-finally:
-    s.close()
 PY
 }
 
@@ -2601,7 +2615,7 @@ role_preflight_after_config() {
     warn_if_process_running
 
     if [ "$MODE" = "reverse-listen" ]; then
-        if ! port_available "0.0.0.0" "$LISTEN_PORT"; then
+        if ! port_available "$LISTEN_HOST" "$LISTEN_PORT"; then
             print_warn "Reverse listen port $LISTEN_PORT appears to be in use"
         fi
         if [ -z "$REVERSE_ALLOWED_DIALER_IPS" ]; then
@@ -2610,7 +2624,7 @@ role_preflight_after_config() {
     elif [ "$MODE" = "reverse-dial" ]; then
         :
     elif [ "$ROLE" = "server" ]; then
-        if ! port_available "0.0.0.0" "$LISTEN_PORT"; then
+        if ! port_available "$LISTEN_HOST" "$LISTEN_PORT"; then
             print_warn "Server listen port $LISTEN_PORT appears to be in use. This is expected during some upgrades if the current service is still running."
         fi
         for file in "$CERT_DIR/server.crt" "$CERT_DIR/server.key" "$CONFIG_DIR/users.yaml"; do
@@ -2628,6 +2642,10 @@ role_preflight_after_config() {
 
 open_firewall_server() {
     if [ "$DRY_RUN" -eq 1 ]; then
+        return
+    fi
+    # An Exit Node dials out; it does not need an inbound tunnel listener.
+    if [ "$MODE" = "reverse-dial" ]; then
         return
     fi
     if [ "$ROLE" != "server" ] && [ "$MODE" != "reverse-listen" ]; then
@@ -2715,7 +2733,7 @@ main() {
     echo ""
     echo -e "${GREEN}========================================${NC}"
     echo -e "${GREEN}  SMTP Tunnel Proxy Installer${NC}"
-    echo -e "${GREEN}  Version 1.4.0${NC}"
+    echo -e "${GREEN}  Version 1.4.2${NC}"
     echo -e "${GREEN}========================================${NC}"
     echo ""
 

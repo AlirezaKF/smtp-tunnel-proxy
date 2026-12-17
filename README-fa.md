@@ -1,632 +1,203 @@
-# SMTP Tunnel Proxy — راهنمای نصب و استفاده
+# SMTP Tunnel Proxy — راهنمای فارسی
 
-SMTP Tunnel Proxy یک تانل TCP با SOCKS5 محلی است که اتصال بین کلاینت و سرور را داخل یک اتصال SMTP-like / STARTTLS منتقل می‌کند.
+**نسخه جاری: 1.3.3** · [راهنمای انگلیسی](README.md) · [مستندات فنی](TECHNICAL.md) · [تاریخچه تغییرات](CHANGELOG.md) · [نسخه‌ها](https://github.com/AlirezaKF/smtp-tunnel-proxy/releases)
 
-معماری پیش‌فرض پروژه:
+این پروژه یک پراکسی TCP مبتنی بر Python است که SOCKS5 محلی، TLS احراز هویت‌شده و انتقال باینری روی اتصال‌های پایدار را فراهم می‌کند. حالت Normal و Reverse روی IPv4 و IPv6 پشتیبانی می‌شوند. در نسخه 1.3.3 زمان‌بندی فریم‌ها و کنترل صف TCP در Reverse اصلاح شده‌اند، بدون تغییر پروتکل FC1.
 
-```text
-V2Ray / Application
-        │
-        ▼
-Local SOCKS5 on client
-127.0.0.1:1080
-        │
-        ▼
-Persistent outbound tunnel
-SMTP-like handshake + STARTTLS + auth + binary frames
-        │
-        ▼
-VPS server on port 587
-        │
-        ▼
-Internet
-```
+این ابزار VPN لایه IP یا سرور ایمیل نیست. SOCKS5 UDP ASSOCIATE پشتیبانی نمی‌شود و سرعت یا دسترسی روی همه شبکه‌ها تضمین نمی‌شود. استفاده باید مجاز باشد.
 
-این نسخه **reverse mode ندارد**. یعنی سرور خارجی به کلاینت وصل نمی‌شود. کلاینت به VPS وصل می‌شود و چندین اتصال SOCKS5 داخل همان tunnel multiplex می‌شوند.
+## ۱. معماری و انتخاب خانواده IP
 
-> هیچ تانلی نمی‌تواند تضمین کند که توسط DPI یا firewall شناسایی یا بلاک نمی‌شود. هدف این پروژه پایداری بهتر، تنظیم‌پذیری بهتر، و حذف fingerprintهای واضح است.
+| حالت | سمت دریافت ترافیک کاربر | سمت خروجی اینترنت | برقرارکننده اتصال TCP تانل |
+|---|---|---|---|
+| Normal | Client (`client.py`) | Server (`server.py`) | Client |
+| Reverse | Access (`client.py`) | Exit (`server.py`) | Exit |
 
----
+در Reverse، Access گواهی و کلید TLS را نگه می‌دارد و Exit آن را اعتبارسنجی می‌کند. داده در هر دو جهت جریان دارد. لازم نیست Exit پورت ورودی تانل داشته باشد.
 
-## مقدارهایی که باید جایگزین شوند
+| خانواده اتصال بیرونی | مقدار `--listen-host` | مقصد اتصال |
+|---|---|---|
+| IPv4 | `0.0.0.0` یا IPv4 محلی | دامنه با رکورد A یا در Reverse آدرس IPv4 |
+| IPv6 | `::` یا IPv6 محلی | دامنه با رکورد AAAA یا در Reverse آدرس IPv6 |
 
-در این راهنما از placeholder استفاده شده است. قبل از اجرای دستورها، این مقادیر را با اطلاعات خودت جایگزین کن:
+آدرس بیرونی تانل و آدرس مقصد درخواست SOCKS5 مستقل هستند. اگر Exit مسیر IPv6 داشته باشد، حتی از طریق تانل IPv4 می‌توان به مقصد IPv6 رسید؛ عکس آن هم ممکن است. روی IPv6 wildcard به پذیرش خودکار IPv4 تکیه نکن. برای هر دو خانواده، bind و مسیر و فایروال را جداگانه بررسی کن. دامنه دارای A و AAAA نیز تضمین نمی‌کند که بهترین مسیر خودکار انتخاب شود.
 
-```text
-GITHUB_USER/REPO_NAME    مسیر repo در GitHub
-YOUR_DOMAIN              دامنه یا hostname متعلق به VPS
-IRAN_SERVER_IP           آی‌پی سرور کلاینت
-USERNAME                 نام کاربر tunnel، مثل client1
-```
+اگر در Reverse به IP مشخص وصل می‌شوی، نام TLS باید همان دامنه درج‌شده در گواهی باشد (`--reverse-domain`). آدرس IPv6 در فیلد host به‌صورت رشته داخل کوتیشن و بدون براکت وارد می‌شود.
 
-نمونه:
+## ۲. نصب جدید
 
-```text
-YOUR_DOMAIN = mail.example.com
-USERNAME = client1
-```
+پیش‌نیازها: Linux با systemd، Python 3.8 به بالا (ترجیحاً نسخه‌ای با پشتیبانی امنیتی جاری، مانند 3.11+)، مسیر قابل دسترسی و گواهی معتبر. SOCKS5 محلی احراز هویت کاربر ندارد و باید روی loopback یا شبکه‌ای محدود قرار گیرد.
 
-از دامنه‌هایی مثل `gmail.com`، `outlook.com` یا هر دامنه‌ای که مالک آن نیستی استفاده نکن.
-
----
-
-## مسیرهای نصب
-
-بعد از نصب:
-
-```text
-/opt/smtp-tunnel/                  فایل‌های برنامه
-/opt/smtp-tunnel/venv/             Python virtualenv
-/etc/smtp-tunnel/config.yaml       کانفیگ اصلی
-/etc/smtp-tunnel/users.yaml        کاربران و secretها
-/etc/smtp-tunnel/certs/            CA و certificateها
-/etc/systemd/system/smtp-tunnel.service
-/var/backups/smtp-tunnel/          بکاپ‌ها و rollback.sh
-/usr/local/bin/smtp-tunnel-adduser
-/usr/local/bin/smtp-tunnel-deluser
-/usr/local/bin/smtp-tunnel-listusers
-/usr/local/bin/smtp-tunnel-update
-```
-
----
-
-## پیش‌نیازها
-
-روی VPS خارجی:
-
-```text
-Ubuntu/Debian Linux
-Python 3.8+
-Port 587 باز باشد
-یک دامنه یا hostname بهتر است داشته باشی
-```
-
-روی سرور کلاینت:
-
-```text
-Ubuntu/Debian Linux
-دسترسی root یا sudo
-پورت محلی SOCKS آزاد باشد، معمولاً 127.0.0.1:1080
-```
-
----
-
-# نصب از صفر روی VPS خارجی، یعنی Server
-
-اگر می‌خواهی نصب کاملاً تمیز باشد، اول نصب قبلی را پاک کن:
+روی هر میزبان کد انتشار مشخص را دریافت و پیش از اجرا بررسی کن:
 
 ```bash
-sudo systemctl stop smtp-tunnel 2>/dev/null || true
-sudo systemctl disable smtp-tunnel 2>/dev/null || true
-
-sudo pkill -f 'python.*server.py' 2>/dev/null || true
-sudo pkill -f 'python.*client.py' 2>/dev/null || true
-sudo pkill -f smtp-tunnel 2>/dev/null || true
-
-sudo rm -f /etc/systemd/system/smtp-tunnel.service
-sudo rm -rf /opt/smtp-tunnel
-sudo rm -rf /etc/smtp-tunnel
-sudo rm -rf /var/log/smtp-tunnel
-sudo rm -f /usr/local/bin/smtp-tunnel-*
-
-sudo systemctl daemon-reload
-sudo systemctl reset-failed
-
-sudo ss -ltnp | grep ':587' || true
+git clone --branch v1.3.3 --single-branch https://github.com/AlirezaKF/smtp-tunnel-proxy.git
+cd smtp-tunnel-proxy
 ```
 
-اگر دستور آخر خروجی نداد، پورت 587 آزاد است.
+تمام دامنه‌ها و IPهای مثال، نمونه مستنداتی هستند؛ جایگزینشان کن. بازه‌های `192.0.2.0/24` و `2001:db8::/32` برای مثال هستند و آدرس عملیاتی نیستند.
 
-نصب server:
+### Normal
+
+روی Server (نمونه IPv4):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/GITHUB_USER/REPO_NAME/main/scripts/bootstrap.sh | sudo bash -s -- \
-  --role server \
-  --repo GITHUB_USER/REPO_NAME \
-  --ref main \
-  --hostname YOUR_DOMAIN \
-  --listen-port 587 \
-  --ehlo-name YOUR_DOMAIN \
-  --service-name smtp-tunnel \
-  --export-client-package \
-  --yes
+sudo bash install.sh --role server --hostname mail.example.com \
+  --listen-host 0.0.0.0 --listen-port 587 --export-client-package
 ```
 
-هنگام نصب، username را ساده انتخاب کن:
-
-```text
-client1
-client2
-iran1
-```
-
-secret می‌تواند پیچیده باشد، ولی username بهتر است ساده باشد.
-
----
-
-## جواب‌های پیشنهادی در نصب interactive سرور
-
-اگر installer سؤال پرسید:
-
-```text
-systemd service name: Enter
-server listen host: Enter
-server listen port: Enter
-public hostname/domain: YOUR_DOMAIN
-EHLO name: Enter
-Generate private CA and server certificate now? y
-Create the first user now? y
-username: USERNAME
-secret: Enter برای auto-generate یا secret قوی دستی
-Export a client bundle to /root for this user? y
-```
-
-بعد از نصب موفق باید این‌ها را ببینی:
-
-```text
-Generating private CA and server certificate
-OK: server config is valid
-Service is active: smtp-tunnel
-Client service bundle created
-```
-
----
-
-## چک کردن Server
-
-روی VPS:
+برای IPv6 مقدار `--listen-host '::'` و رکورد DNS متناسب را تنظیم کن. اگر بسته Client در نصب ساخته نشد:
 
 ```bash
-sudo systemctl status smtp-tunnel --no-pager
-sudo journalctl -u smtp-tunnel -n 100 --no-pager
-sudo ss -ltnp | grep ':587' || true
-sudo ls -lh /etc/smtp-tunnel/certs/
-ls -lh /root/smtp-tunnel-client-*.tar.gz
-```
-
-Validation:
-
-```bash
-sudo /opt/smtp-tunnel/venv/bin/python /opt/smtp-tunnel/server.py \
-  -c /etc/smtp-tunnel/config.yaml \
-  --check
-```
-
-خروجی درست:
-
-```text
-OK: server config is valid
-```
-
----
-
-# ساخت کاربر جدید روی Server
-
-برای ساخت کاربر جدید:
-
-```bash
-cd /opt/smtp-tunnel
-sudo ./smtp-tunnel-adduser USERNAME --output-dir /root
+sudo smtp-tunnel-adduser example-user --output-dir /root
 sudo systemctl restart smtp-tunnel
 ```
 
-اگر wrapper درست نصب شده باشد:
+بسته خروجی را امن به Client منتقل کن و آنجا اجرا کن:
 
 ```bash
-sudo smtp-tunnel-adduser USERNAME --output-dir /root
-sudo systemctl restart smtp-tunnel
+sudo bash install.sh --role client \
+  --from-package /root/smtp-tunnel-client-example-user.tar.gz
 ```
 
-فایل package ساخته می‌شود:
+بسته حاوی اطلاعات احراز هویت است؛ آن را منتشر نکن. در نصب دستی Client از نام دامنه منطبق با گواهی، Secret و در صورت استفاده از CA خصوصی از فایل CA عمومی استفاده کن. نبود CA اختصاصی به معنی اعتبارسنجی با CA سیستم است، نه خاموش کردن بررسی TLS.
 
-```text
-/root/smtp-tunnel-client-USERNAME.tar.gz
-```
+### Reverse
 
-لیست کاربران:
+یک Secret قوی ایجاد و همان را به‌صورت امن به میزبان دوم منتقل کن:
 
 ```bash
-sudo smtp-tunnel-listusers
+sudo sh -c 'umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > /root/reverse.secret'
 ```
 
-حذف کاربر:
+روی Access (مثال IPv4 با Let's Encrypt):
 
 ```bash
-sudo smtp-tunnel-deluser USERNAME
-sudo systemctl restart smtp-tunnel
+sudo bash install.sh --role client --mode reverse-listen \
+  --listen-host 0.0.0.0 --reverse-port 587 \
+  --reverse-domain access.example.com \
+  --reverse-cert-mode letsencrypt --letsencrypt-challenge http-01 \
+  --letsencrypt-email admin@example.com \
+  --allowed-dialer-ip 192.0.2.20 \
+  --username example-user --secret-file /root/reverse.secret \
+  --socks-host 127.0.0.1 --socks-port 1080 \
+  --production-reverse-tuning --non-interactive --yes
 ```
 
-نکته: سرور `users.yaml` را هنگام startup می‌خواند، پس بعد از add/delete کردن user باید سرویس restart شود.
+دامنه، ایمیل و IP مستنداتی را جایگزین کن. برای IPv6 از `--listen-host '::'` و آدرس واقعی IPv6 سمت Exit در `--allowed-dialer-ip` استفاده کن. در HTTP-01، دامنه و پورت ۸۰ عمومی باید قابل دسترسی باشند. روش DNS-01، گواهی موجود یا CA خصوصی نیز پشتیبانی می‌شود؛ توضیح جزئیات در [راهنمای انگلیسی](README.md#reverse-mode) آمده است. هر دو خانواده فایروال و مسیر DNS را بررسی کن.
 
----
-
-# کپی package به سرور کلاینت
-
-روی VPS:
+روی Exit:
 
 ```bash
-scp /root/smtp-tunnel-client-USERNAME.tar.gz root@IRAN_SERVER_IP:/root/
+sudo bash install.sh --role server --mode reverse-dial \
+  --reverse-host access.example.com --reverse-port 587 \
+  --reverse-domain access.example.com --tls-verify-mode system-ca \
+  --username example-user --secret-file /root/reverse.secret \
+  --production-reverse-tuning --non-interactive --yes
 ```
 
-اگر نام فایل فرق داشت:
+در حالت CA خصوصی، `--tls-verify-mode private-ca --reverse-ca-cert /path/to/ca.crt` را به‌جای system-ca استفاده کن. کلید خصوصی Access نباید به Exit منتقل شود. mTLS هنوز پیاده نشده است.
 
-```bash
-ls -lh /root/smtp-tunnel-client-*.tar.gz
-```
+## ۳. پروفایل پیشنهادی Reverse
 
----
-
-# نصب از صفر روی سرور کلاینت
-
-اول نصب قبلی را پاک کن:
-
-```bash
-sudo systemctl stop smtp-tunnel 2>/dev/null || true
-sudo systemctl disable smtp-tunnel 2>/dev/null || true
-
-sudo pkill -f 'python.*server.py' 2>/dev/null || true
-sudo pkill -f 'python.*client.py' 2>/dev/null || true
-sudo pkill -f smtp-tunnel 2>/dev/null || true
-
-sudo rm -f /etc/systemd/system/smtp-tunnel.service
-sudo rm -rf /opt/smtp-tunnel
-sudo rm -rf /etc/smtp-tunnel
-sudo rm -rf /var/log/smtp-tunnel
-sudo rm -f /usr/local/bin/smtp-tunnel-*
-
-sudo systemctl daemon-reload
-sudo systemctl reset-failed
-
-sudo ss -ltnp | grep ':1080' || true
-```
-
-اگر پورت 1080 آزاد نبود، یا سرویس مزاحم را متوقف کن یا در نصب client پورت SOCKS دیگری بده.
-
-نصب client از package:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/GITHUB_USER/REPO_NAME/main/scripts/bootstrap.sh -o /root/bootstrap.sh
-
-sudo bash /root/bootstrap.sh \
-  --role client \
-  --repo GITHUB_USER/REPO_NAME \
-  --ref main \
-  --from-package /root/smtp-tunnel-client-USERNAME.tar.gz
-```
-
----
-
-## چک کردن Client
-
-روی سرور کلاینت:
-
-```bash
-sudo systemctl status smtp-tunnel --no-pager
-sudo journalctl -u smtp-tunnel -n 100 --no-pager
-sudo ss -ltnp | grep ':1080' || true
-```
-
-Validation:
-
-```bash
-sudo /opt/smtp-tunnel/venv/bin/python /opt/smtp-tunnel/client.py \
-  -c /etc/smtp-tunnel/config.yaml \
-  --check
-```
-
----
-
-# تست اتصال SOCKS
-
-روی سرور کلاینت:
-
-```bash
-curl -x socks5h://127.0.0.1:1080 https://ifconfig.me
-```
-
-تست همزمان:
-
-```bash
-for i in 1 2 3 4 5; do
-  curl -x socks5h://127.0.0.1:1080 https://ifconfig.me &
-done
-wait
-```
-
-اگر IP خروجی نشان داده شد، tunnel کار می‌کند.
-
----
-
-# تنظیم V2Ray
-
-در V2Ray، outbound یا proxy را روی SOCKS5 محلی بگذار:
-
-```text
-SOCKS host: 127.0.0.1
-SOCKS port: 1080
-SOCKS version: 5
-```
-
-برای curl بهتر است از `socks5h` استفاده شود تا DNS هم از سمت proxy انجام شود:
-
-```bash
-curl -x socks5h://127.0.0.1:1080 https://ifconfig.me
-```
-
----
-
-# مدیریت سرویس
-
-روی هر دو سرور:
-
-```bash
-sudo systemctl status smtp-tunnel --no-pager
-sudo systemctl restart smtp-tunnel
-sudo systemctl stop smtp-tunnel
-sudo systemctl start smtp-tunnel
-sudo journalctl -u smtp-tunnel -f
-```
-
-فعال‌سازی در boot:
-
-```bash
-sudo systemctl enable smtp-tunnel
-```
-
----
-
-# آپدیت نصب موجود
-
-برای آپدیت بدون پاک کردن config و secretها:
-
-روی server:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/GITHUB_USER/REPO_NAME/main/scripts/bootstrap.sh | sudo bash -s -- \
-  --role server \
-  --repo GITHUB_USER/REPO_NAME \
-  --ref main \
-  --non-interactive
-```
-
-روی client:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/GITHUB_USER/REPO_NAME/main/scripts/bootstrap.sh | sudo bash -s -- \
-  --role client \
-  --repo GITHUB_USER/REPO_NAME \
-  --ref main \
-  --non-interactive
-```
-
-Installer قبل از جایگزینی فایل‌ها backup می‌سازد.
-
----
-
-# Rollback
-
-اگر نصب یا آپدیت خراب شد، installer مسیر backup را چاپ می‌کند، مثلاً:
-
-```text
-/var/backups/smtp-tunnel/YYYYMMDD-HHMMSS/
-```
-
-Rollback:
-
-```bash
-sudo /var/backups/smtp-tunnel/YYYYMMDD-HHMMSS/rollback.sh
-sudo systemctl daemon-reload
-sudo systemctl restart smtp-tunnel
-```
-
----
-
-# تنظیمات مهم config
-
-مسیر config:
-
-```text
-/etc/smtp-tunnel/config.yaml
-```
-
-تنظیمات پیشنهادی برای نصب جدید:
+با گزینه اختیاری `--production-reverse-tuning` در نصب جدید، نقطه شروع زیر پیشنهاد می‌شود:
 
 ```yaml
 tunnel:
-  keepalive_interval: 45
-  keepalive_timeout: 120
-  reconnect_initial_delay: 2
-  reconnect_max_delay: 60
-  reconnect_jitter: 0.35
-
-smtp:
-  ehlo_name: YOUR_DOMAIN
+  connections: 8
+  adaptive_connections: true
+  min_connections: 4
+  max_connections: 8
+  scale_up_active_channels: 2
+  scale_down_idle_seconds: 180
+  keepalive_interval: 90
+  keepalive_timeout: 240
+performance:
+  profile: throughput
+metrics:
+  enabled: true
+  log_interval: 30
+  verbose: false
+transport:
+  reverse_flow_control: true
+  reverse_fair_scheduling: true
+  reverse_load_aware_selection: false
+  reverse_notsent_lowat: 262144
+  reverse_tcp_congestion: system
+logging:
+  log_destinations: false
+  log_session_events: true
+  log_metrics: true
 ```
 
-برای `smtp.ehlo_name` از دامنه یا hostname خودت استفاده کن.
+۴ تا ۸ Session پیشنهاد اولیه است، نه بهترین مقدار اثبات‌شده برای تمام شبکه‌ها. تنظیم تعداد Session در Exit انجام می‌شود. در حالت adaptive مقدار `connections` جایگزین حالت fixed است. گزینه قدیمی `scale_up_bytes_per_second` فقط برای سازگاری پذیرفته می‌شود. انتخاب آزمایشی Session بر اساس بار، به دلیل افت بعضی نتایج، غیرفعال است. `system` الگوریتم کنترل ازدحام فعلی سیستم را نگه می‌دارد؛ پروژه تنظیم سراسری BBR یا CUBIC را تغییر نمی‌دهد. پیش‌فرض‌های عمومی Normal و کانفیگ کاربران قبلی تغییر نمی‌کنند.
 
----
+## ۴. بررسی و استفاده
 
-# Certificate و TLS
-
-Server certificate و CA در این مسیر ساخته می‌شوند:
-
-```text
-/etc/smtp-tunnel/certs/
-```
-
-فایل‌های مهم:
-
-```text
-ca.crt
-ca.key
-server.crt
-server.key
-```
-
-برای client فقط `ca.crt` لازم است.
-
-فایل‌های زیر را روی GitHub نگذار:
-
-```text
-ca.key
-server.key
-users.yaml واقعی
-config.yaml واقعی دارای secret
-client packageهای واقعی
-secret fileها
-```
-
----
-
-# عیب‌یابی
-
-## سرویس بالا نمی‌آید
+روی هر میزبان:
 
 ```bash
-sudo systemctl status smtp-tunnel --no-pager
-sudo journalctl -u smtp-tunnel -n 150 --no-pager
+systemctl is-active smtp-tunnel
+systemctl is-enabled smtp-tunnel
+sudo journalctl -u smtp-tunnel -n 30 --no-pager
 ```
 
-## پورت server باز نیست
-
-روی VPS:
+روی Client یا Access:
 
 ```bash
-sudo ss -ltnp | grep ':587' || true
+curl -fsS --noproxy '' -x socks5h://127.0.0.1:1080 https://example.com/ -o /dev/null
 ```
 
-## پورت client باز نیست
-
-روی سرور کلاینت:
+روی Exit در حالت Reverse:
 
 ```bash
-sudo ss -ltnp | grep ':1080' || true
+ss -tin state established '( dport = :587 )'
+sudo journalctl -u smtp-tunnel --since '10 minutes ago' --no-pager | grep 'Reverse status:'
 ```
 
-## خطای certificate
+پورت مثال را با پورت خودت جایگزین کن. برنامه کاربر یا frontend VPN می‌تواند درخواست‌های TCP را به SOCKS5 محلی بدهد. UDP از این پراکسی عبور نمی‌کند. سرعت درخواست کوچک و بزرگ روی دستگاه نهایی را جداگانه بسنج.
 
-روی server:
+## ۵. آپدیت و بازگشت
+
+برای نصب استاندارد، به‌جای پاک کردن کانفیگ یا اجرای نصب مجدد، از Updater همان انتشار استفاده کن. روی هر میزبان مربوطه اجرا شود؛ در Reverse ابتدا Access و سپس Exit:
 
 ```bash
-sudo ls -lh /etc/smtp-tunnel/certs/
+REF=v1.3.3
+curl -fsSL "https://raw.githubusercontent.com/AlirezaKF/smtp-tunnel-proxy/$REF/smtp-tunnel-update" -o /tmp/smtp-tunnel-update
+sudo bash /tmp/smtp-tunnel-update --ref "$REF"
 ```
 
-باید این‌ها وجود داشته باشند:
+Updater کد را مرحله‌بندی، اعتبارسنجی و پشتیبان‌گیری می‌کند و سرویس را راه‌اندازی مجدد می‌کند. تنظیمات زنده، کاربران، گواهی‌ها، فایروال و unit سرویس تغییر نمی‌کنند. هنگام خطای راه‌اندازی تشخیص‌داده‌شده، بازگشت خودکار انجام می‌شود؛ اتصال و انتقال واقعی نیز باید بررسی شوند. نام سرویس یا مسیر نصب سفارشی به تطبیق دستی نیاز دارد. `--source-dir /path/to/repository` برای سورس محلی قابل استفاده است.
 
-```text
-ca.crt
-server.crt
-server.key
-```
-
-اگر نبودند:
+برای Rollback از مسیر واقعی که Updater چاپ می‌کند استفاده کن؛ نمونه (مسیر را جایگزین کن):
 
 ```bash
-sudo mkdir -p /etc/smtp-tunnel/certs
-
-sudo /opt/smtp-tunnel/venv/bin/python /opt/smtp-tunnel/generate_certs.py \
-  --hostname YOUR_DOMAIN \
-  --output-dir /etc/smtp-tunnel/certs
-
-sudo systemctl restart smtp-tunnel
+sudo bash /var/backups/smtp-tunnel/UPDATE_BACKUP/rollback.sh
 ```
 
-## Auth failed
+Rollback کد، تغییر جداگانه کانفیگ را برنمی‌گرداند. ری‌استارت هر میزبان Channelهای فعال را قطع می‌کند. اگر سرویس فعال‌سازی در بوت شده و شبکه و فایروال و frontend پایدار باشند، پس از بوت دوباره می‌تواند متصل شود؛ این شرایط را پیش از اتکا به بازیابی خودکار بررسی کن.
 
-روی server:
+## ۶. عیب‌یابی
+
+| مشکل | اقدام |
+|---|---|
+| اتصال برقرار نمی‌شود | DNS A/AAAA، آدرس bind، مسیر و فایروال متناسب را بررسی کن. |
+| خطای TLS یا Auth | نام و اعتبار گواهی، CA یا fingerprint، Secret، username و ساعت میزبان‌ها را بررسی کن. |
+| همه Sessionها ناگهان قطع می‌شوند | PID، زمان شروع سرویس، systemd timer، cron و Watchdogهای خارجی هر دو میزبان را بررسی کن. تغییر IP یک سرویس جانبی لزوماً دلیل ری‌استارت کل تانل نیست. |
+| سرعت ناپایدار | درخواست‌های کوچک و بزرگ، صف TCP، RTT و نسبت بایت‌های Retransmission را در بار واقعی بررسی کن. |
+| تعداد Session بالا می‌ماند | Channelهای طولانی می‌توانند مانع کاهش تعداد اتصال شوند؛ قبل از کاهش سقف بار واقعی را بررسی کن. |
+
+برای بررسی کانفیگ، با Python محیط نصب‌شده برنامه متناسب با نقش را همراه با `--check -c /etc/smtp-tunnel/config.yaml` اجرا کن. لاگ خلاصه حتی با `verbose: false` شامل آمار تفاضلی TCP و بیشینه زمان انتظار صف است. این شاخص‌ها نه Packet Loss مستقیم هستند و نه تأخیر کامل کاربر. راهنمای بیشتر در [مستندات فنی](TECHNICAL.md).
+
+## ۷. آزمایش و امنیت
 
 ```bash
-sudo smtp-tunnel-listusers
-sudo journalctl -u smtp-tunnel -n 100 --no-pager
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -p 'test_*.py' -v
+bash tests/test_update.sh
+bash tests/test_installer.sh
 ```
 
-بعد از اضافه کردن user جدید:
+تست‌های TCP/TLS محلی IPv4 و IPv6، صحت داده، Scheduler، Updater و تنظیمات Installer را بررسی می‌کنند. [نتایج آزمایشگاهی و مشاهده واقعی بدون اطلاعات شناسایی‌کننده](docs/BENCHMARKS.md) را ببین. این نتایج تضمین سرعت WAN نیستند.
 
-```bash
-sudo systemctl restart smtp-tunnel
-```
-
-## Package ناقص ساخته شده
-
-اگر هنگام ساخت user این هشدارها را دیدی:
-
-```text
-client.py not found
-common.py not found
-requirements.txt not found
-```
-
-از مسیر درست اجرا کن:
-
-```bash
-cd /opt/smtp-tunnel
-sudo ./smtp-tunnel-adduser USERNAME --output-dir /root
-```
-
-بعد:
-
-```bash
-tar -tzf /root/smtp-tunnel-client-USERNAME.tar.gz | head -50
-```
-
----
-
-# خطای شناخته‌شده فعلی
-
-ممکن است بعد از نصب این خط دیده شود:
-
-```text
-workdir: unbound variable
-```
-
-اگر قبل از آن این‌ها آمده باشند:
-
-```text
-OK: server config is valid
-Service is active: smtp-tunnel
-Bootstrap complete
-```
-
-نصب انجام شده، ولی `scripts/bootstrap.sh` باید اصلاح شود تا در cleanup از متغیر تعریف‌نشده استفاده نکند.
-
----
-
-# امنیت
-
-- فایل `users.yaml` شامل secret کاربران است.
-- فایل‌های private key را public نکن.
-- برای production، secret را در command line ننویس.
-- از package تولیدشده برای همان user استفاده کن.
-- بعد از حذف یا اضافه کردن user، server را restart کن.
-- repo عمومی نباید config واقعی، secret واقعی، key خصوصی یا package واقعی client داشته باشد.
-
----
-
-# محدودیت‌ها
-
-- این پروژه تضمین نمی‌کند اتصال هرگز شناسایی یا بلاک نمی‌شود.
-- Python/OpenSSL TLS fingerprint همچنان قابل مشاهده است.
-- رفتار long-lived TLS روی پورت SMTP-like ممکن است غیرعادی باشد.
-- reverse mode در این نسخه پیاده‌سازی نشده است.
-- استفاده از این ابزار باید مطابق قوانین و مجوزهای محیط خودت باشد.
-
----
-
-# License
-
-See `LICENSE`.
-
-## به‌روزرسانی 1.3.1
-
-قالب فریم و TLS حالت Reverse تغییر نکرده است. در حالت Normal نبود CA اختصاصی به معنی استفاده از CA سیستم است؛ فایل CA نامعتبر یا گمشده خطا می‌دهد. غیرفعال کردن بررسی گواهی صرفاً با `client.allow_insecure_no_ca: true` و بدون CA اختصاصی ممکن است و برای استفاده عملی توصیه نمی‌شود. اسکریپت جدید `smtp-tunnel-update` از مخزن همین Fork یا مسیر محلی (`--source-dir`) به‌روزرسانی می‌کند و تنظیمات زنده را بازنویسی نمی‌کند. قبل از اجرا از یکسان بودن نسخه هر دو سمت و صحت فایل‌ها اطمینان حاصل کنید.
-
-## نسخه آزمایشی 1.3.2
-
-در Reverse، کنترل جریان مستقل FC1 با پنجره ۲ MiB و سقف ۱۶ کانال فعال در هر Session، پس از TLS و احراز هویت و توافق هر دو سمت فعال می‌شود. داده و CLOSE به ترتیب پردازش می‌شوند. با تنظیم `transport.reverse_flow_control: false` در هر یک از دو سمت، پروتکل قدیمی استفاده می‌شود؛ این گزینه معادل Rollback کامل نیست. افزایش تعداد Session دیگر صرفاً با سرعت یک دانلود رخ نمی‌دهد؛ تعداد کانال‌های واقعی باید از حاصل‌ضرب تعداد Session هدف و `scale_up_active_channels` بیشتر شود. تنظیمات فعلی سرورها خودکار بازنویسی نمی‌شوند. آزمون محلی با تأخیر و محدودیت سرعت مصنوعی، جایگزین آزمون Packet Loss واقعی نیست و بهبود سرعت WAN را تضمین نمی‌کند.
-
-## نسخه آزمایشی 1.3.3
-
-در Reverse FC1 زمان‌بندی منصفانه با قطعه‌های DATA حداکثر ۱۶ KiB، صف محدود هر Session و اولویت محدود فریم‌های کنترلی اضافه شده است. تنظیم TCP_NOTSENT_LOWAT فقط برای اتصال‌های بیرونی تانل اعمال می‌شود. TLS، احراز هویت، پروتکل FC1، محدودیت‌های صریح تعداد Session و تنظیمات فعلی سرورها حفظ می‌شوند. انتخاب Session بر اساس بار به دلیل افت عملکرد در برخی آزمون‌های مختلط، به‌صورت پیش‌فرض غیرفعال است. انتخاب الگوریتم کنترل ازدحام فقط برای Socket تانل ممکن است و مقدار system الگوریتم فعلی سیستم را حفظ می‌کند.
-
-تنظیمات جدید اختیاری‌اند: `reverse_fair_scheduling: true`، `reverse_load_aware_selection: false`، `reverse_notsent_lowat: 262144` و `reverse_tcp_congestion: system` در بخش transport. حتی با `metrics.verbose: false`، آمار تفاضلی TCP و صف‌ها ثبت می‌شود. آزمون‌های محلی جایگزین تست Packet Loss و WAN واقعی نیستند و بهبود سرعت اینترنت کاربر نهایی هنوز اثبات نشده است.
+Secret، بسته Client، کانفیگ عملیاتی، کلید خصوصی، IPهای واقعی و لاگ خام را منتشر نکن. [سیاست امنیتی](SECURITY.md) و [مجوز GPL-3.0](LICENSE) را ببین.

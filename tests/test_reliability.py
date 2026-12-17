@@ -1,4 +1,4 @@
-"""Regression tests for 1.3.1. Real TCP/TLS and SOCKS; no external network."""
+"""Regression tests. Real TCP/TLS and SOCKS over IPv4 and IPv6 loopback."""
 import asyncio
 import hashlib
 import os
@@ -215,10 +215,16 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             await close_writer(writer)
 
     async def test_normal_mode_tls_transfer(self):
+        await self._normal_mode_tls_transfer("127.0.0.1")
+
+    async def test_normal_mode_tls_ipv6_transfer(self):
+        await self._normal_mode_tls_transfer("::1")
+
+    async def _normal_mode_tls_transfer(self, outer_host):
         target_port = await self.listen(self.target)
         srv = TunnelServer(ServerConfig(hostname='localhost', cert_file=self.cert, key_file=self.key),
                            {'test': UserConfig('test', self.secret)})
-        port = await self.listen(srv.handle_client)
+        port = await self.listen(srv.handle_client, outer_host)
         tunnel = TunnelClient(ClientConfig(server_host='localhost', server_port=port,
                                            username='test', secret=self.secret), self.cert)
         self.tunnels.append(tunnel)
@@ -238,13 +244,19 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(tunnel.connected)
 
     async def test_reverse_mode_tls_ipv6_four_flows(self):
+        await self._reverse_mode_tls_four_flows("::1")
+
+    async def test_reverse_mode_tls_ipv4_four_flows(self):
+        await self._reverse_mode_tls_four_flows("127.0.0.1")
+
+    async def _reverse_mode_tls_four_flows(self, outer_host):
         target_port = await self.listen(self.target)
-        access = ReverseAccessListener(ReverseListenConfig(listen_host='::1', auth_username='test',
-            auth_secret=self.secret, allowed_dialer_ips=['::1'], tls=ReverseListenTLSConfig(
+        access = ReverseAccessListener(ReverseListenConfig(listen_host=outer_host, auth_username='test',
+            auth_secret=self.secret, allowed_dialer_ips=[outer_host], tls=ReverseListenTLSConfig(
                 domain='localhost', cert_file=self.cert, key_file=self.key)), '127.0.0.1', 0)
-        port = await self.listen(access.handle_dialer, '::1')
+        port = await self.listen(access.handle_dialer, outer_host)
         socks_port = await self.listen(SOCKS5Server(access.session_pool).handle_client)
-        dialer = ReverseDialer(ReverseDialConfig(access_host='::1', access_port=port,
+        dialer = ReverseDialer(ReverseDialConfig(access_host=outer_host, access_port=port,
             tls_server_name='localhost', auth_username='test', auth_secret=self.secret,
             tls=ReverseDialTLSConfig(verify_mode='private-ca', ca_cert=self.cert)),
             metrics_config=MetricsConfig(enabled=False))
@@ -262,6 +274,12 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_reverse_bidirectional_credit_and_checksum(self):
+        await self._reverse_bidirectional_credit_and_checksum("::1")
+
+    async def test_reverse_ipv4_bidirectional_credit_and_checksum(self):
+        await self._reverse_bidirectional_credit_and_checksum("127.0.0.1")
+
+    async def _reverse_bidirectional_credit_and_checksum(self, outer_host):
         data = DATA * 2 + b'final-tail'
         async def echo_target(reader, writer):
             try:
@@ -273,12 +291,12 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await close_writer(writer)
         target_port = await self.listen(echo_target)
-        access = ReverseAccessListener(ReverseListenConfig(listen_host='::1', auth_username='test',
-            auth_secret=self.secret, allowed_dialer_ips=['::1'], tls=ReverseListenTLSConfig(
+        access = ReverseAccessListener(ReverseListenConfig(listen_host=outer_host, auth_username='test',
+            auth_secret=self.secret, allowed_dialer_ips=[outer_host], tls=ReverseListenTLSConfig(
                 domain='localhost', cert_file=self.cert, key_file=self.key)), '127.0.0.1', 0)
-        port = await self.listen(access.handle_dialer, '::1')
+        port = await self.listen(access.handle_dialer, outer_host)
         socks_port = await self.listen(SOCKS5Server(access.session_pool).handle_client)
-        dialer = ReverseDialer(ReverseDialConfig(access_host='::1', access_port=port,
+        dialer = ReverseDialer(ReverseDialConfig(access_host=outer_host, access_port=port,
             tls_server_name='localhost', auth_username='test', auth_secret=self.secret,
             tls=ReverseDialTLSConfig(verify_mode='private-ca', ca_cert=self.cert)),
             metrics_config=MetricsConfig(enabled=False))

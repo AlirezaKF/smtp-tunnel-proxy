@@ -5,7 +5,7 @@
 # Server Configuration (for server.py)
 # ============================================================================
 server:
-  # Listen address (0.0.0.0 for all interfaces)
+  # Listen address (0.0.0.0 for IPv4, :: for IPv6; do not assume dual-stack)
   host: "0.0.0.0"
 
   # SMTP submission port (587 is standard)
@@ -72,8 +72,8 @@ tunnel:
 
   # Number of reverse-dial tunnel sessions from VPS to Access Node.
   # Normal mode and generic examples default to 1.
-  # Reverse guidance: adaptive 2-16 is the current quieter daily production target;
-  # fixed 20 is available for temporary maximum-speed testing.
+  # Reverse deployments can opt into adaptive 4-8 (see examples below).
+  # Generic defaults remain unchanged for compatibility.
   connections: 1
   # Adaptive reverse-dial mode starts fewer idle sessions and scales up under load.
   adaptive_connections: false
@@ -154,19 +154,20 @@ smtp:
 # ============================================================================
 # Normal mode remains the default. To enable true reverse mode:
 #
-# Access Node / Iran-side (client.py):
+# Access Node (client.py):
 #
 # client:
 #   mode: reverse-listen
 #   socks_host: "127.0.0.1"
 #   socks_port: 1080
 #   reverse:
-#     listen_host: "0.0.0.0"
+#     listen_host: "0.0.0.0"  # or "::" for IPv6
 #     listen_port: 587
-#     auth_username: "reverse1"
+#     auth_username: "example-user"
 #     auth_secret_file: "/etc/smtp-tunnel/reverse.secret"
 #     allowed_dialer_ips:
-#       - "VPS_PUBLIC_IP"
+#       - "192.0.2.20"       # documentation-only IPv4; replace or remove
+#       - "2001:db8::20"     # documentation-only IPv6; replace or remove
 #     tls:
 #       cert_mode: "letsencrypt"   # letsencrypt | existing | private-ca
 #       domain: "access.example.com"
@@ -179,12 +180,12 @@ smtp:
 #       enabled: false  # planned for Stage 1b
 #
 # tunnel:
-#   connections: 16  # current quieter production target; fixed-mode fallback
+#   connections: 8  # suggested reverse profile; fixed-mode fallback
 #   adaptive_connections: true
-#   min_connections: 2
-#   max_connections: 16
+#   min_connections: 4
+#   max_connections: 8
 #   scale_up_active_channels: 2
-#   scale_up_bytes_per_second: 131072
+#   scale_up_bytes_per_second: 131072  # legacy compatibility; ignored for scaling
 #   scale_down_idle_seconds: 180
 #   scale_down_noise_bytes: 65536
 #   scale_down_noise_window_seconds: 300
@@ -198,10 +199,10 @@ smtp:
 # server:
 #   mode: reverse-dial
 #   reverse:
-#     access_host: "access.example.com"
+#     access_host: "access.example.com"  # A/AAAA hostname or IP literal; TLS name below
 #     access_port: 587
 #     tls_server_name: "access.example.com"
-#     auth_username: "reverse1"
+#     auth_username: "example-user"
 #     auth_secret_file: "/etc/smtp-tunnel/reverse.secret"
 #     tls:
 #       verify_mode: "system-ca"  # system-ca | private-ca | fingerprint
